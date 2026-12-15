@@ -34,6 +34,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import socket
 import struct
 import sys
@@ -157,6 +158,20 @@ SHOT_DIR = None
 
 class BadRequestError(ValueError):
     pass
+
+
+class CdpProtocolError(RuntimeError):
+    """CDP 协议层错误（JSON-RPC error 响应）：WebSocket 本身仍然健康，不应触发 drop/重连。"""
+
+    def __init__(self, method, error):
+        self.method = method
+        self.code = error.get("code") if isinstance(error, dict) else None
+        self.cdp_message = str(error.get("message", "")) if isinstance(error, dict) else str(error)
+        super().__init__(f"{method} -> {json.dumps(error, ensure_ascii=False)}")
+        # 选中的标签被关掉后 sessionId 失效：重新 attach 到存活标签即可，不需要重连
+        self.session_lost = self.code == -32001 or bool(
+            re.search(r"session with given id not found|no target with given id|target closed",
+                      self.cdp_message, re.I))
 
 
 class WS:
@@ -285,25 +300,37 @@ class CDP:
             msg = {"id": self.id, "method": method, "params": params or {}}
             if session:
                 msg["sessionId"] = session
+            # 只有真正的传输层异常（断连 / 读超时 / 帧损坏）才 drop 并重连。
+            # 浏览器返回的 JSON-RPC error（如 -32001 会话已失效）不关闭 WebSocket ——
+            # 重连会新建连接，而 Edge 每条新连接都要人工点一次「允许」。
             try:
                 self.ws.send_text(json.dumps(msg))
                 while True:
                     m = json.loads(self.ws.recv_text())
                     if m.get("id") == self.id:
-                        if "error" in m:
-                            raise RuntimeError(f"{method} -> {m['error']}")
-                        return m.get("result", {})
+                        break
             except (ConnectionError, OSError, ValueError) as e:
                 self.drop(f"{type(e).__name__}: {e}")
                 raise
+            if "error" in m:
+                err = CdpProtocolError(method, m["error"])
+                if session and session == self.session and err.session_lost:
+                    self.session = None
+                    self.target = None
+                raise err
+            return m.get("result", {})
 
     # ---------- 高层操作 ----------
     def attach(self, target_id):
         self.target = target_id
-        self.session = self.send("Target.attachToTarget",
-                                 {"targetId": target_id, "flatten": True})["sessionId"]
-        self.send("Page.enable", session=self.session)
-        self.send("Runtime.enable", session=self.session)
+        try:
+            self.session = self.send("Target.attachToTarget",
+                                     {"targetId": target_id, "flatten": True})["sessionId"]
+            self.send("Page.enable", session=self.session)
+            self.send("Runtime.enable", session=self.session)
+        except CdpProtocolError:
+            self.session, self.target = None, None
+            raise
         return self.session
 
     def use(self, target_id=None):
@@ -315,14 +342,27 @@ class CDP:
                         else self.send("Target.createTarget", {"url": "about:blank"})["targetId"])
         return self.session
 
-    def wait_ready(self, timeout=30):
+    def with_session(self, fn):
+        """带 session 执行命令；若选中的标签刚好被关掉（-32001 会话失效），
+        清掉失效 session 并自动 attach 到一个还活着的标签重试一次 —— 全程复用同一条 WebSocket。"""
         s = self.use()
+        try:
+            return fn(s)
+        except CdpProtocolError as e:
+            if not e.session_lost:
+                raise
+            if self.session == s:
+                self.session = self.target = None
+            return fn(self.use())
+
+    def wait_ready(self, timeout=30):
         end = time.time() + timeout
         while time.time() < end:
             try:
-                if self.send("Runtime.evaluate",
-                             {"expression": "document.readyState", "returnByValue": True},
-                             session=s)["result"].get("value") == "complete":
+                if self.with_session(lambda s: self.send(
+                        "Runtime.evaluate",
+                        {"expression": "document.readyState", "returnByValue": True},
+                        session=s)["result"].get("value") == "complete"):
                     return True
             except Exception:  # noqa: BLE001
                 pass
@@ -330,13 +370,12 @@ class CDP:
         return False
 
     def meta(self):
-        s = self.use()
         expr = ("JSON.stringify({url:location.href,title:document.title,"
                 "chars:document.body?document.body.innerText.length:0,"
                 "text:document.body?document.body.innerText.replace(/\\s+/g,' ').slice(0,300):''})")
-        return json.loads(self.send("Runtime.evaluate",
-                                    {"expression": expr, "returnByValue": True},
-                                    session=s)["result"]["value"])
+        r = self.with_session(lambda s: self.send(
+            "Runtime.evaluate", {"expression": expr, "returnByValue": True}, session=s))
+        return json.loads(r["result"]["value"])
 
     def _resolve_shot_path(self, path):
         if SHOT_DIR is None:
@@ -353,7 +392,8 @@ class CDP:
 
     def shot(self, path):
         out = self._resolve_shot_path(path)
-        data = self.send("Page.captureScreenshot", {"format": "png"}, session=self.use())["data"]
+        data = self.with_session(lambda s: self.send(
+            "Page.captureScreenshot", {"format": "png"}, session=s))["data"]
         with open(out, "wb") as f:
             f.write(base64.b64decode(data))
         return out
@@ -442,7 +482,7 @@ class Handler(BaseHTTPRequestHandler):
             url = q.get("url", "about:blank")
             if path == "/open":
                 cdp.attach(cdp.send("Target.createTarget", {"url": "about:blank"})["targetId"])
-            cdp.send("Page.navigate", {"url": url}, session=cdp.use())
+            cdp.with_session(lambda s: cdp.send("Page.navigate", {"url": url}, session=s))
             cdp.wait_ready()
             time.sleep(0.6)
             meta = cdp.meta()
@@ -450,9 +490,10 @@ class Handler(BaseHTTPRequestHandler):
                 meta["shot"] = cdp.shot(q["shot"])
             return {"ok": True, **meta}
         if path == "/js":
-            r = cdp.send("Runtime.evaluate",
-                         {"expression": q.get("expr", "1"), "returnByValue": True,
-                          "awaitPromise": True}, session=cdp.use())["result"]
+            r = cdp.with_session(lambda s: cdp.send(
+                "Runtime.evaluate",
+                {"expression": q.get("expr", "1"), "returnByValue": True,
+                 "awaitPromise": True}, session=s))["result"]
             return {"ok": True, "value": r.get("value"), "type": r.get("type"),
                     "desc": r.get("description")}
         if path == "/shot":

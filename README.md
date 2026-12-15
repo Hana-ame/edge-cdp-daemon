@@ -110,6 +110,7 @@ curl -H "Authorization: Bearer your-secret" "http://<HOST_IP>:9411/status"
 - **本地代理会劫持连接**：机器上若设了 `http_proxy`，连 `127.0.0.1` 也会被转发（表现为 `ConnectionRefused 10061` 或握手超时）。脚本启动时清空 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（含小写）。
 - **`localhost` 可能解析到 `::1`**：浏览器只监听 `127.0.0.1`，连接拒绝。统一用 `127.0.0.1`。
 - **`/js` 特殊字符**：查询串里的 `+`、`&`、`#`、空格要 URL 编码，否则表达式被截断。用 `curl --get --data-urlencode "expr=..."` 最稳。
+- **选中的标签被关掉不会掉线**：浏览器返回的 JSON-RPC error（如 `-32001 Session with given id not found`）是协议层错误，WebSocket 仍然健康 —— 守护进程**不会**关闭重连，而是清掉失效 `sessionId`、自动 attach 到一个还活着的标签重试一次。只有真正的传输层异常（socket 断开 / 读失败 / 帧损坏）才 drop + 重连；重连意味着新建 WebSocket，会让 Edge 再弹一次人工确认。
 
 ## 测试
 

@@ -10,7 +10,16 @@ import threading
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9987
 STATE = {"targets": [{"targetId": "T1", "type": "page", "title": "Mock Page",
-                      "url": "https://mock.local/"}], "seq": 1}
+                      "url": "https://mock.local/"}], "seq": 1,
+         "sessions": {}, "conns": 0}
+
+
+class MockError(Exception):
+    """CDP 协议层错误响应的模拟。"""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
 PNG = base64.b64encode(bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
     "0000000d49444154789c6360000002000100 05fe02fea7d4b0a90000000049454e44ae426082".replace(" ", "")
@@ -54,6 +63,11 @@ def send_text(sock, text):
 
 def handle(msg):
     m, p = msg.get("method"), msg.get("params", {}) or {}
+    sid = msg.get("sessionId")
+    # 模拟真实浏览器：session 绑定的标签被关掉后，后续带该 session 的命令返回 -32001
+    if sid is not None and STATE["sessions"].get(sid) not in {
+            t["targetId"] for t in STATE["targets"]}:
+        raise MockError(-32001, "Session with given id not found.")
     if m == "Browser.getVersion":
         return {"product": "MockEdge/1.0", "protocolVersion": "1.3"}
     if m == "Target.getTargets":
@@ -65,7 +79,14 @@ def handle(msg):
                                  "url": "about:blank"})
         return {"targetId": tid}
     if m == "Target.attachToTarget":
-        return {"sessionId": "S-" + p.get("targetId", "?")}
+        tid = p.get("targetId", "?")
+        sid = "S-" + tid
+        STATE["sessions"][sid] = tid
+        return {"sessionId": sid}
+    if m == "Target.closeTarget":
+        tid = p.get("targetId")
+        STATE["targets"] = [t for t in STATE["targets"] if t["targetId"] != tid]
+        return {"success": True}
     if m in ("Page.enable", "Runtime.enable", "Page.navigate"):
         if m == "Page.navigate":
             STATE["targets"][-1]["url"] = p.get("url", "")
@@ -73,6 +94,10 @@ def handle(msg):
         return {}
     if m == "Runtime.evaluate":
         e = p.get("expression", "")
+        if e == "__close__":  # 测试用：关掉本 session 绑定的标签
+            tid = STATE["sessions"].get(sid)
+            STATE["targets"] = [t for t in STATE["targets"] if t["targetId"] != tid]
+            return {"result": {"type": "undefined"}}
         if e == "document.readyState":
             return {"result": {"type": "string", "value": "complete"}}
         if e.startswith("JSON.stringify"):
@@ -90,6 +115,8 @@ def handle(msg):
 
 def serve(sock):
     try:
+        STATE["conns"] += 1
+        print(f"[mock] ws connection #{STATE['conns']}", flush=True)
         req = b""
         while b"\r\n\r\n" not in req:
             req += sock.recv(4096)
@@ -108,8 +135,11 @@ def serve(sock):
             if op not in (0x1, 0x2):
                 continue
             msg = json.loads(data)
-            res = handle(msg)
-            send_text(sock, json.dumps({"id": msg["id"], "result": res}))
+            try:
+                out = {"id": msg["id"], "result": handle(msg)}
+            except MockError as e:
+                out = {"id": msg["id"], "error": {"code": e.code, "message": str(e)}}
+            send_text(sock, json.dumps(out))
     except Exception:  # noqa: BLE001
         pass
     finally:

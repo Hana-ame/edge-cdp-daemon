@@ -204,6 +204,20 @@ const SHOT_DIR = cfg.shotDir;
 
 class BadRequestError extends Error {}
 
+/** CDP 协议层错误（JSON-RPC error 响应）：WebSocket 本身仍然健康，不应触发 drop/重连 */
+class CdpProtocolError extends Error {
+  constructor(method, error) {
+    super(`${method} -> ${typeof error === "object" && error !== null ? JSON.stringify(error) : String(error)}`);
+    this.name = "CdpProtocolError";
+    this.method = method;
+    this.code = error && typeof error === "object" ? error.code : undefined;
+    this.cdpMessage = error && typeof error === "object" ? String(error.message || "") : String(error || "");
+    // 选中的标签被关掉后 sessionId 失效：重新 attach 到存活标签即可，不需要重连
+    this.sessionLost = this.code === -32001
+      || /session with given id not found|no target with given id|target closed/i.test(this.cdpMessage);
+  }
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 class WS {
@@ -373,19 +387,29 @@ class CDP {
       const id = this.id;
       const msg = { id, method, params };
       if (session) msg.sessionId = session;
+      // 只有真正的传输层异常（断连 / 读超时 / 帧损坏）才 drop 并重连。
+      // 浏览器返回的 JSON-RPC error（如 -32001 会话已失效）不关闭 WebSocket ——
+      // 重连会新建连接，而 Edge 每条新连接都要人工点一次「允许」。
+      let m = null;
       try {
         this.ws.sendText(JSON.stringify(msg));
         for (;;) {
-          const m = JSON.parse(await this.ws.recvText());
-          if (m.id === id) {
-            if (m.error) throw new Error(`${method} -> ${JSON.stringify(m.error)}`);
-            return m.result || {};
-          }
+          const r = JSON.parse(await this.ws.recvText());
+          if (r.id === id) { m = r; break; }
         }
       } catch (e) {
         this.drop(`${e.name}: ${e.message}`);
         throw e;
       }
+      if (m.error) {
+        const err = new CdpProtocolError(method, m.error);
+        if (session && session === this.session && err.sessionLost) {
+          this.session = null;
+          this.target = null;
+        }
+        throw err;
+      }
+      return m.result || {};
     };
     const p = this.chain.then(run, run);
     this.chain = p.catch(() => {});
@@ -394,9 +418,14 @@ class CDP {
 
   async attach(targetId) {
     this.target = targetId;
-    this.session = (await this.send("Target.attachToTarget", { targetId, flatten: true })).sessionId;
-    await this.send("Page.enable", {}, this.session);
-    await this.send("Runtime.enable", {}, this.session);
+    try {
+      this.session = (await this.send("Target.attachToTarget", { targetId, flatten: true })).sessionId;
+      await this.send("Page.enable", {}, this.session);
+      await this.send("Runtime.enable", {}, this.session);
+    } catch (e) {
+      if (e instanceof CdpProtocolError) { this.session = null; this.target = null; }
+      throw e;
+    }
     return this.session;
   }
 
@@ -413,14 +442,31 @@ class CDP {
     return this.session;
   }
 
-  async waitReady(timeout = 30000) {
+  /**
+   * 带 session 执行命令；若选中的标签刚好被关掉（-32001 会话失效），
+   * 清掉失效 session 并自动 attach 到一个还活着的标签重试一次 —— 全程复用同一条 WebSocket。
+   */
+  async withSession(fn) {
     const s = await this.use();
+    try {
+      return await fn(s);
+    } catch (e) {
+      if (!(e instanceof CdpProtocolError) || !e.sessionLost) throw e;
+      if (this.session === s) { this.session = null; this.target = null; }
+      return fn(await this.use());
+    }
+  }
+
+  async waitReady(timeout = 30000) {
     const end = Date.now() + timeout;
     while (Date.now() < end) {
       try {
-        const r = await this.send("Runtime.evaluate",
-          { expression: "document.readyState", returnByValue: true }, s);
-        if (r.result?.value === "complete") return true;
+        const done = await this.withSession(async (s) => {
+          const r = await this.send("Runtime.evaluate",
+            { expression: "document.readyState", returnByValue: true }, s);
+          return r.result?.value === "complete";
+        });
+        if (done) return true;
       } catch { /* target 可能在切换 */ }
       await sleep(400);
     }
@@ -428,11 +474,11 @@ class CDP {
   }
 
   async meta() {
-    const s = await this.use();
     const expr = "JSON.stringify({url:location.href,title:document.title,"
       + "chars:document.body?document.body.innerText.length:0,"
       + "text:document.body?document.body.innerText.replace(/\\s+/g,' ').slice(0,300):''})";
-    const r = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true }, s);
+    const r = await this.withSession((s) => this.send("Runtime.evaluate",
+      { expression: expr, returnByValue: true }, s));
     return JSON.parse(r.result.value);
   }
 
@@ -453,8 +499,7 @@ class CDP {
 
   async shot(file) {
     const out = this._resolveShotPath(file);
-    const s = await this.use();
-    const r = await this.send("Page.captureScreenshot", { format: "png" }, s);
+    const r = await this.withSession((s) => this.send("Page.captureScreenshot", { format: "png" }, s));
     fs.writeFileSync(out, Buffer.from(r.data, "base64"));
     return out;
   }
@@ -546,7 +591,7 @@ const server = http.createServer(async (req, res) => {
         const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
         await cdp.attach(targetId);
       }
-      await cdp.send("Page.navigate", { url: q.url || "about:blank" }, await cdp.use());
+      await cdp.withSession((s) => cdp.send("Page.navigate", { url: q.url || "about:blank" }, s));
       await cdp.waitReady();
       await sleep(600);
       const meta = await cdp.meta();
@@ -554,8 +599,8 @@ const server = http.createServer(async (req, res) => {
       return reply({ ok: true, ...meta });
     }
     if (p === "/js") {
-      const r = await cdp.send("Runtime.evaluate",
-        { expression: q.expr || "1", returnByValue: true, awaitPromise: true }, await cdp.use());
+      const r = await cdp.withSession((s) => cdp.send("Runtime.evaluate",
+        { expression: q.expr || "1", returnByValue: true, awaitPromise: true }, s));
       return reply({ ok: true, value: r.result?.value, type: r.result?.type, desc: r.result?.description });
     }
     if (p === "/shot") return reply({ ok: true, path: await cdp.shot(q.path || "shot.png") });
