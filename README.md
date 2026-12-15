@@ -53,6 +53,23 @@ curl "http://127.0.0.1:9411/cookies"
 curl "http://127.0.0.1:9411/quit"
 ```
 
+### 开启 `0.0.0.0`（WSL2 / Docker / 局域网访问）
+
+默认仅监听 `127.0.0.1`。如需跨容器或局域网调用，可通过 `--public`（或 `--listen-all` / `--host 0.0.0.0`）开启，并搭配 `--token`：
+
+```bash
+# Python
+python python/cdp_daemon.py --public --token "your-secret" --allow-ips "127.0.0.1,172.16.0.0/12"
+
+# Node
+node node/cdp-daemon.mjs --public --token "your-secret" --allow-ips "127.0.0.1,172.16.0.0/12"
+
+# 客户端携带 Bearer Token（或 X-CDP-Token）调用
+curl -H "Authorization: Bearer your-secret" "http://<HOST_IP>:9411/status"
+```
+
+> 监听非本机地址时，若未提供 `--token` / `CDP_DAEMON_TOKEN`，程序会直接拒绝启动；仅在完全隔离的内网环境中才可显式追加 `--no-auth`（或 `CDP_INSECURE_NO_AUTH=1`）关闭鉴权。
+
 ## 接口
 
 | 路径 | 说明 |
@@ -69,13 +86,19 @@ curl "http://127.0.0.1:9411/quit"
 
 除 `/status` 外，其余接口在连接未就绪时最多等待 `?wait=<秒>`（默认 240）让浏览器完成确认，超时返回 503。
 
-环境变量：
+命令行参数与环境变量（CLI 参数优先级高于环境变量）：
 
-| 变量 | 默认 | 说明 |
-| --- | --- | --- |
-| `CDP_DAEMON_PORT` | `9411`（Python） / `9412`（Node） | 本地 HTTP 端口 |
-| `CDP_DEVTOOLS_PORT_FILE` | Edge 稳定版默认目录 | `DevToolsActivePort` 路径 |
-| `CDP_CONNECT_TIMEOUT` | `600` 秒 / `600000` 毫秒 | 等待人工确认的握手超时 |
+| CLI 参数 | 环境变量 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `--host <addr>` | `CDP_DAEMON_HOST` | `127.0.0.1` | HTTP 监听地址 |
+| `--public` / `--listen-all` | `CDP_ALLOW_LAN` | 关闭 | 快捷开关，设为 `1`/`true` 时监听 `0.0.0.0` |
+| `--port <port>` | `CDP_DAEMON_PORT` | `9411`（Python） / `9412`（Node） | HTTP 端口 |
+| `--token <str>` | `CDP_DAEMON_TOKEN` | 空 | 访问令牌（`Authorization: Bearer` 或 `X-CDP-Token`） |
+| `--allow-ips <csv>` | `CDP_ALLOW_IPS` | 空（不限） | 来源 IP / CIDR 白名单，逗号分隔 |
+| `--shot-dir <dir>` | `CDP_SHOT_DIR` | 非本机时默认当前目录 | 限制截图写入目录，防止路径穿越 |
+| `--no-auth` | `CDP_INSECURE_NO_AUTH` | 关闭 | 允许非本机无令牌监听（危险，仅限隔离内网） |
+| — | `CDP_DEVTOOLS_PORT_FILE` | Edge 稳定版默认目录 | `DevToolsActivePort` 路径 |
+| — | `CDP_CONNECT_TIMEOUT` | `600` 秒 / `600000` 毫秒 | 等待人工确认的握手超时 |
 
 ## 协议细节（踩过的坑）
 
@@ -97,8 +120,8 @@ mkdir -p tests/tmp
 printf '9987\n/devtools/browser/mock-uuid\n' > tests/tmp/DevToolsActivePort
 
 python tests/mock_cdp.py 9987 &
-CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort CDP_DAEMON_PORT=9481 python python/cdp_daemon.py &
-CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort CDP_DAEMON_PORT=9482 node node/cdp-daemon.mjs &
+CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort python python/cdp_daemon.py --port 9481 &
+CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort node node/cdp-daemon.mjs --port 9482 &
 
 curl "http://127.0.0.1:9481/status"; curl "http://127.0.0.1:9482/status"
 ```
@@ -107,7 +130,8 @@ curl "http://127.0.0.1:9481/status"; curl "http://127.0.0.1:9482/status"
 
 这个进程能读取该浏览器 profile 的全部 cookie、以已登录身份操作页面。因此：
 
-- 只监听 `127.0.0.1`，不要改成 `0.0.0.0`，不要做端口转发。
+- 默认只监听 `127.0.0.1`。
+- 若因 WSL2 / Docker / 局域网需要通过 `--public` 或 `--host 0.0.0.0` 对外监听，必须配置 `--token`（或 `CDP_DAEMON_TOKEN`），并建议叠加 `--allow-ips` 限定网段；此时 `/shot` 也会自动限制在工作目录（或 `--shot-dir`）内。
 - 不用的时侯 `GET /quit` 掉；浏览器关掉后连接即失效。
 - 浏览器重启、或这个进程被杀，重连会再触发**一次**确认 —— 这是浏览器的设计，绕不过。
 

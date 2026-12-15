@@ -10,21 +10,33 @@
 
 用法：
   python cdp_daemon.py
+  python cdp_daemon.py --public --token your-secret
+  python cdp_daemon.py --host 0.0.0.0 --token your-secret --allow-ips 127.0.0.1,172.16.0.0/12
   curl "http://127.0.0.1:9411/status"
   curl "http://127.0.0.1:9411/open?url=https://example.com&shot=a.png"
   curl --get --data-urlencode "expr=document.title" "http://127.0.0.1:9411/js"
   curl "http://127.0.0.1:9411/quit"
 
-环境变量：
-  CDP_DAEMON_PORT       本地 HTTP 端口，默认 9411
+环境变量（命令行 flag 优先级高于环境变量）：
+  CDP_DAEMON_HOST         监听地址，默认 127.0.0.1（--host）
+  CDP_ALLOW_LAN           设为 1/true 时监听 0.0.0.0（--public / --listen-all）
+  CDP_DAEMON_PORT         HTTP 端口，默认 9411（--port）
+  CDP_DAEMON_TOKEN        访问令牌，非本机监听时强制要求（--token）
+  CDP_ALLOW_IPS           来源 IP/CIDR 白名单，逗号分隔（--allow-ips）
+  CDP_SHOT_DIR            截图输出目录限制，非本机监听时默认当前目录（--shot-dir）
+  CDP_INSECURE_NO_AUTH    设为 1/true 允许非本机无令牌监听，慎用（--no-auth）
   CDP_DEVTOOLS_PORT_FILE  DevToolsActivePort 文件路径，默认 Edge 稳定版默认目录
-  CDP_CONNECT_TIMEOUT   握手等待人工确认的秒数，默认 600
+  CDP_CONNECT_TIMEOUT     握手等待人工确认的秒数，默认 600
 """
+import argparse
 import base64
+import hmac
+import ipaddress
 import json
 import os
 import socket
 import struct
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,9 +50,113 @@ DEFAULT_PORT_FILE = os.path.join(
     os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
     "Microsoft", "Edge", "User Data", "DevToolsActivePort",
 )
+
+
+def _env_bool(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_loopback_host(host):
+    h = host.strip().lower()
+    if h in ("localhost", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _parse_allow_ips(raw):
+    nets = []
+    if not raw:
+        return nets
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        nets.append(ipaddress.ip_network(item, strict=False))
+    return nets
+
+
+def _parse_config(argv=None):
+    p = argparse.ArgumentParser(
+        prog="cdp_daemon.py",
+        description="复用已授权 Edge/Chrome 调试 WebSocket 的本地 HTTP 守护进程",
+    )
+    p.add_argument("--host", default=None, help="监听地址（默认 127.0.0.1；覆盖 CDP_DAEMON_HOST 与 --public）")
+    p.add_argument("--public", "--listen-all", dest="public", action="store_true",
+                   help="监听 0.0.0.0（等价于 CDP_ALLOW_LAN=1）")
+    p.add_argument("--port", type=int, default=None, help="HTTP 端口（默认 9411 或 CDP_DAEMON_PORT）")
+    p.add_argument("--token", default=None, help="访问令牌（覆盖 CDP_DAEMON_TOKEN）")
+    p.add_argument("--allow-ips", dest="allow_ips", default=None,
+                   help="来源 IP/CIDR 白名单，逗号分隔（覆盖 CDP_ALLOW_IPS）")
+    p.add_argument("--shot-dir", dest="shot_dir", default=None,
+                   help="限制截图输出目录（覆盖 CDP_SHOT_DIR；非本机监听时默认当前目录）")
+    p.add_argument("--no-auth", dest="no_auth", action="store_true",
+                   help="显式允许非本机地址无令牌监听（危险，仅限隔离内网）")
+    args = p.parse_args(argv)
+
+    env_host = os.environ.get("CDP_DAEMON_HOST", "").strip()
+    allow_lan = args.public or _env_bool("CDP_ALLOW_LAN")
+    if args.host is not None:
+        host = args.host.strip()
+    elif env_host:
+        host = env_host
+    elif allow_lan:
+        host = "0.0.0.0"
+    else:
+        host = "127.0.0.1"
+
+    port = args.port if args.port is not None else int(os.environ.get("CDP_DAEMON_PORT", "9411"))
+    token = args.token if args.token is not None else os.environ.get("CDP_DAEMON_TOKEN", "")
+    allow_ips_raw = args.allow_ips if args.allow_ips is not None else os.environ.get("CDP_ALLOW_IPS", "")
+    no_auth = args.no_auth or _env_bool("CDP_INSECURE_NO_AUTH")
+    shot_dir_raw = args.shot_dir if args.shot_dir is not None else os.environ.get("CDP_SHOT_DIR", "").strip()
+
+    try:
+        allow_nets = _parse_allow_ips(allow_ips_raw)
+    except ValueError as e:
+        p.error(f"无效的 --allow-ips / CDP_ALLOW_IPS: {e}")
+
+    is_loopback = _is_loopback_host(host)
+    if not is_loopback and not token and not no_auth:
+        print(
+            f"[daemon] 拒绝启动：监听非本机地址 {host} 时必须设置访问令牌，防止局域网未授权接管浏览器。\n"
+            "  推荐用法：python cdp_daemon.py --public --token <你的密钥>\n"
+            "  或设置环境变量：CDP_ALLOW_LAN=1 CDP_DAEMON_TOKEN=<你的密钥>\n"
+            "  如确需在隔离内网免密监听，请显式追加 --no-auth（或 CDP_INSECURE_NO_AUTH=1）。",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(2)
+
+    shot_dir = os.path.realpath(shot_dir_raw) if shot_dir_raw else (None if is_loopback else os.path.realpath(os.getcwd()))
+
+    return {
+        "port_file": os.environ.get("CDP_DEVTOOLS_PORT_FILE", DEFAULT_PORT_FILE),
+        "host": host,
+        "port": port,
+        "connect_timeout": float(os.environ.get("CDP_CONNECT_TIMEOUT", "600")),
+        "token": token,
+        "allow_nets": allow_nets,
+        "allow_ips_raw": allow_ips_raw,
+        "no_auth": no_auth,
+        "is_loopback": is_loopback,
+        "shot_dir": shot_dir,
+    }
+
+
 PORT_FILE = os.environ.get("CDP_DEVTOOLS_PORT_FILE", DEFAULT_PORT_FILE)
+HTTP_HOST = "127.0.0.1"
 HTTP_PORT = int(os.environ.get("CDP_DAEMON_PORT", "9411"))
 CONNECT_TIMEOUT = float(os.environ.get("CDP_CONNECT_TIMEOUT", "600"))
+AUTH_TOKEN = ""
+ALLOW_NETS = []
+SHOT_DIR = None
+
+
+class BadRequestError(ValueError):
+    pass
 
 
 class WS:
@@ -222,14 +338,28 @@ class CDP:
                                     {"expression": expr, "returnByValue": True},
                                     session=s)["result"]["value"])
 
+    def _resolve_shot_path(self, path):
+        if SHOT_DIR is None:
+            return os.path.abspath(path)
+        candidate = path if os.path.isabs(path) else os.path.join(SHOT_DIR, path)
+        resolved = os.path.realpath(candidate)
+        try:
+            common = os.path.commonpath([SHOT_DIR, resolved])
+        except ValueError:
+            raise BadRequestError("shot path outside allowed directory")
+        if common != SHOT_DIR or resolved == SHOT_DIR:
+            raise BadRequestError("shot path outside allowed directory")
+        return resolved
+
     def shot(self, path):
+        out = self._resolve_shot_path(path)
         data = self.send("Page.captureScreenshot", {"format": "png"}, session=self.use())["data"]
-        with open(path, "wb") as f:
+        with open(out, "wb") as f:
             f.write(base64.b64decode(data))
-        return os.path.abspath(path)
+        return out
 
 
-cdp = CDP()
+cdp = None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -238,22 +368,55 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def _reply(self, obj, code=200):
+    def _reply(self, obj, code=200, extra_headers=None):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
+    def _check_access(self):
+        if ALLOW_NETS:
+            raw_ip = self.client_address[0]
+            ip = raw_ip[7:] if raw_ip.startswith("::ffff:") else raw_ip
+            try:
+                addr = ipaddress.ip_address(ip)
+            except ValueError:
+                self._reply({"ok": False, "error": "forbidden"}, 403)
+                return False
+            if not any(addr in net for net in ALLOW_NETS):
+                self._reply({"ok": False, "error": "forbidden"}, 403)
+                return False
+
+        if AUTH_TOKEN:
+            auth = self.headers.get("Authorization", "")
+            if auth[:7].lower() == "bearer ":
+                tok = auth[7:].strip()
+            else:
+                tok = self.headers.get("X-CDP-Token", "").strip()
+            if not hmac.compare_digest(tok.encode("utf-8"), AUTH_TOKEN.encode("utf-8")):
+                self._reply({"ok": False, "error": "unauthorized"}, 401, {"WWW-Authenticate": "Bearer"})
+                return False
+        return True
+
     def do_GET(self):
+        if not self._check_access():
+            return
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:
             if u.path != "/status" and not cdp.ready.wait(timeout=float(q.get("wait", 240))):
                 return self._reply({"ok": False, "state": cdp.state,
                                     "error": "等待浏览器确认超时：" + cdp.err}, 503)
-            self._reply(self.route(u.path, q))
+            res = self.route(u.path, q)
+            code = 404 if res.get("error") == "unknown path" else 200
+            self._reply(res, code)
+        except BadRequestError as e:
+            self._reply({"ok": False, "error": str(e)}, 400)
         except Exception as e:  # noqa: BLE001
             self._reply({"ok": False, "state": cdp.state, "error": f"{type(e).__name__}: {e}"}, 500)
 
@@ -308,6 +471,29 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": False, "error": "unknown path"}
 
 
+def main():
+    global PORT_FILE, HTTP_HOST, HTTP_PORT, CONNECT_TIMEOUT, AUTH_TOKEN, ALLOW_NETS, SHOT_DIR, cdp
+    cfg = _parse_config()
+    PORT_FILE = cfg["port_file"]
+    HTTP_HOST = cfg["host"]
+    HTTP_PORT = cfg["port"]
+    CONNECT_TIMEOUT = cfg["connect_timeout"]
+    AUTH_TOKEN = cfg["token"]
+    ALLOW_NETS = cfg["allow_nets"]
+    SHOT_DIR = cfg["shot_dir"]
+
+    cdp = CDP()
+    if not cfg["is_loopback"]:
+        auth_desc = "token" if AUTH_TOKEN else "DISABLED (--no-auth)"
+        ips_desc = cfg["allow_ips_raw"] or "*"
+        print(
+            f"[WARN] listening on non-loopback {HTTP_HOST}:{HTTP_PORT} "
+            f"(auth={auth_desc}, allow_ips={ips_desc}, shot_dir={SHOT_DIR})",
+            flush=True,
+        )
+    print(f"[daemon] http://{HTTP_HOST}:{HTTP_PORT}  DevToolsActivePort={PORT_FILE}", flush=True)
+    ThreadingHTTPServer((HTTP_HOST, HTTP_PORT), Handler).serve_forever()
+
+
 if __name__ == "__main__":
-    print(f"[daemon] http://127.0.0.1:{HTTP_PORT}  DevToolsActivePort={PORT_FILE}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", HTTP_PORT), Handler).serve_forever()
+    main()

@@ -10,14 +10,22 @@
  *
  * 用法:
  *   node cdp-daemon.mjs
+ *   node cdp-daemon.mjs --public --token your-secret
+ *   node cdp-daemon.mjs --host 0.0.0.0 --token your-secret --allow-ips 127.0.0.1,172.16.0.0/12
  *   curl "http://127.0.0.1:9412/status"
  *   curl "http://127.0.0.1:9412/open?url=https://example.com&shot=a.png"
  *   curl --get --data-urlencode "expr=document.title" "http://127.0.0.1:9412/js"
  *
- * 环境变量:
- *   CDP_DAEMON_PORT       本地 HTTP 端口, 默认 9412
+ * 环境变量（命令行 flag 优先级高于环境变量）:
+ *   CDP_DAEMON_HOST         监听地址, 默认 127.0.0.1 (--host)
+ *   CDP_ALLOW_LAN           设为 1/true 时监听 0.0.0.0 (--public / --listen-all)
+ *   CDP_DAEMON_PORT         HTTP 端口, 默认 9412 (--port)
+ *   CDP_DAEMON_TOKEN        访问令牌, 非本机监听时强制要求 (--token)
+ *   CDP_ALLOW_IPS           来源 IP/CIDR 白名单, 逗号分隔 (--allow-ips)
+ *   CDP_SHOT_DIR            截图输出目录限制, 非本机监听时默认当前目录 (--shot-dir)
+ *   CDP_INSECURE_NO_AUTH    设为 1/true 允许非本机无令牌监听, 慎用 (--no-auth)
  *   CDP_DEVTOOLS_PORT_FILE  DevToolsActivePort 路径, 默认 Edge 稳定版默认目录
- *   CDP_CONNECT_TIMEOUT   握手等待人工确认的毫秒数, 默认 600000
+ *   CDP_CONNECT_TIMEOUT     握手等待人工确认的毫秒数, 默认 600000
  */
 import net from "node:net";
 import http from "node:http";
@@ -30,9 +38,171 @@ const DEFAULT_PORT_FILE = path.join(
   process.env.LOCALAPPDATA || os.homedir(),
   "Microsoft", "Edge", "User Data", "DevToolsActivePort",
 );
-const PORT_FILE = process.env.CDP_DEVTOOLS_PORT_FILE || DEFAULT_PORT_FILE;
-const HTTP_PORT = Number(process.env.CDP_DAEMON_PORT || 9412);
-const CONNECT_TIMEOUT = Number(process.env.CDP_CONNECT_TIMEOUT || 600000);
+
+const envBool = (name) => ["1", "true", "yes", "on"].includes((process.env[name] || "").trim().toLowerCase());
+
+function isLoopbackHost(host) {
+  const h = host.trim().toLowerCase();
+  if (h === "localhost" || h === "::1") return true;
+  const v4 = h.startsWith("::ffff:") ? h.slice(7) : h;
+  if (net.isIPv4(v4)) {
+    return Number(v4.split(".")[0]) === 127;
+  }
+  return false;
+}
+
+function printHelp() {
+  console.log(
+    "用法: node cdp-daemon.mjs [options]\n\n" +
+    "选项:\n" +
+    "  --host <addr>         监听地址（默认 127.0.0.1；覆盖 CDP_DAEMON_HOST 与 --public）\n" +
+    "  --public, --listen-all  监听 0.0.0.0（等价于 CDP_ALLOW_LAN=1）\n" +
+    "  --port <port>         HTTP 端口（默认 9412 或 CDP_DAEMON_PORT）\n" +
+    "  --token <str>         访问令牌（覆盖 CDP_DAEMON_TOKEN）\n" +
+    "  --allow-ips <csv>     来源 IP/CIDR 白名单，逗号分隔（覆盖 CDP_ALLOW_IPS）\n" +
+    "  --shot-dir <dir>      限制截图输出目录（覆盖 CDP_SHOT_DIR；非本机监听时默认当前目录）\n" +
+    "  --no-auth             显式允许非本机地址无令牌监听（危险，仅限隔离内网）\n" +
+    "  -h, --help            显示此帮助信息\n",
+  );
+}
+
+function parseArgs(argv) {
+  const opts = {
+    host: null,
+    public: false,
+    port: null,
+    token: null,
+    allowIps: null,
+    shotDir: null,
+    noAuth: false,
+  };
+  const valueFlags = {
+    "--host": "host",
+    "--port": "port",
+    "--token": "token",
+    "--allow-ips": "allowIps",
+    "--shot-dir": "shotDir",
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "-h" || arg === "--help") {
+      printHelp();
+      process.exit(0);
+    } else if (arg === "--public" || arg === "--listen-all") {
+      opts.public = true;
+    } else if (arg === "--no-auth") {
+      opts.noAuth = true;
+    } else if (arg.includes("=") && valueFlags[arg.slice(0, arg.indexOf("="))]) {
+      const idx = arg.indexOf("=");
+      opts[valueFlags[arg.slice(0, idx)]] = arg.slice(idx + 1);
+    } else if (valueFlags[arg]) {
+      if (i + 1 >= argv.length) {
+        console.error(`[daemon] 缺少参数值: ${arg}`);
+        process.exit(2);
+      }
+      opts[valueFlags[arg]] = argv[++i];
+    } else {
+      console.error(`[daemon] 未知参数: ${arg}（使用 --help 查看用法）`);
+      process.exit(2);
+    }
+  }
+  return opts;
+}
+
+function buildAllowList(raw) {
+  if (!raw || !raw.trim()) return null;
+  const list = new net.BlockList();
+  for (const part of raw.split(",")) {
+    const item = part.trim();
+    if (!item) continue;
+    if (item.includes("/")) {
+      const [addr, prefixStr] = item.split("/");
+      const prefix = Number(prefixStr);
+      const family = net.isIPv6(addr) ? "ipv6" : (net.isIPv4(addr) ? "ipv4" : null);
+      if (!family || !Number.isInteger(prefix) || prefix < 0 || prefix > (family === "ipv6" ? 128 : 32)) {
+        throw new Error(`无效 CIDR: ${item}`);
+      }
+      list.addSubnet(addr, prefix, family);
+    } else {
+      const family = net.isIPv6(item) ? "ipv6" : (net.isIPv4(item) ? "ipv4" : null);
+      if (!family) throw new Error(`无效 IP: ${item}`);
+      list.addAddress(item, family);
+    }
+  }
+  return list;
+}
+
+function loadConfig() {
+  const args = parseArgs(process.argv.slice(2));
+  const envHost = (process.env.CDP_DAEMON_HOST || "").trim();
+  const allowLan = args.public || envBool("CDP_ALLOW_LAN");
+  let host;
+  if (args.host !== null) host = args.host.trim();
+  else if (envHost) host = envHost;
+  else if (allowLan) host = "0.0.0.0";
+  else host = "127.0.0.1";
+
+  const port = args.port !== null ? Number(args.port) : Number(process.env.CDP_DAEMON_PORT || 9412);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    console.error(`[daemon] 无效端口: ${args.port ?? process.env.CDP_DAEMON_PORT}`);
+    process.exit(2);
+  }
+
+  const token = args.token !== null ? args.token : (process.env.CDP_DAEMON_TOKEN || "");
+  const allowIpsRaw = args.allowIps !== null ? args.allowIps : (process.env.CDP_ALLOW_IPS || "");
+  const noAuth = args.noAuth || envBool("CDP_INSECURE_NO_AUTH");
+  const shotDirRaw = args.shotDir !== null ? args.shotDir.trim() : (process.env.CDP_SHOT_DIR || "").trim();
+
+  let allowList = null;
+  try {
+    allowList = buildAllowList(allowIpsRaw);
+  } catch (e) {
+    console.error(`[daemon] 无效的 --allow-ips / CDP_ALLOW_IPS: ${e.message}`);
+    process.exit(2);
+  }
+
+  const isLoopback = isLoopbackHost(host);
+  if (!isLoopback && !token && !noAuth) {
+    console.error(
+      `[daemon] 拒绝启动：监听非本机地址 ${host} 时必须设置访问令牌，防止局域网未授权接管浏览器。\n` +
+      "  推荐用法：node cdp-daemon.mjs --public --token <你的密钥>\n" +
+      "  或设置环境变量：CDP_ALLOW_LAN=1 CDP_DAEMON_TOKEN=<你的密钥>\n" +
+      "  如确需在隔离内网免密监听，请显式追加 --no-auth（或 CDP_INSECURE_NO_AUTH=1）。",
+    );
+    process.exit(2);
+  }
+
+  let shotDir = null;
+  if (shotDirRaw) {
+    shotDir = fs.existsSync(shotDirRaw) ? fs.realpathSync(shotDirRaw) : path.resolve(shotDirRaw);
+  } else if (!isLoopback) {
+    shotDir = fs.realpathSync(process.cwd());
+  }
+
+  return {
+    portFile: process.env.CDP_DEVTOOLS_PORT_FILE || DEFAULT_PORT_FILE,
+    host,
+    port,
+    connectTimeout: Number(process.env.CDP_CONNECT_TIMEOUT || 600000),
+    token,
+    allowList,
+    allowIpsRaw,
+    noAuth,
+    isLoopback,
+    shotDir,
+  };
+}
+
+const cfg = loadConfig();
+const PORT_FILE = cfg.portFile;
+const HTTP_HOST = cfg.host;
+const HTTP_PORT = cfg.port;
+const CONNECT_TIMEOUT = cfg.connectTimeout;
+const AUTH_TOKEN = cfg.token;
+const ALLOW_LIST = cfg.allowList;
+const SHOT_DIR = cfg.shotDir;
+
+class BadRequestError extends Error {}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -266,10 +436,25 @@ class CDP {
     return JSON.parse(r.result.value);
   }
 
+  _resolveShotPath(file) {
+    if (!SHOT_DIR) {
+      return path.isAbsolute(file) ? file : path.resolve(process.cwd(), file);
+    }
+    const candidate = path.isAbsolute(file) ? path.resolve(file) : path.resolve(SHOT_DIR, file);
+    const parent = path.dirname(candidate);
+    const realParent = fs.existsSync(parent) ? fs.realpathSync(parent) : parent;
+    const resolved = path.join(realParent, path.basename(candidate));
+    const rel = path.relative(SHOT_DIR, resolved);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new BadRequestError("shot path outside allowed directory");
+    }
+    return resolved;
+  }
+
   async shot(file) {
+    const out = this._resolveShotPath(file);
     const s = await this.use();
     const r = await this.send("Page.captureScreenshot", { format: "png" }, s);
-    const out = path.isAbsolute(file) ? file : path.resolve(process.cwd(), file);
     fs.writeFileSync(out, Buffer.from(r.data, "base64"));
     return out;
   }
@@ -285,14 +470,49 @@ const waitReady = async (ms) => {
   return false;
 };
 
+function timingSafeEqualStr(a, b) {
+  const ba = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
+
+function checkAccess(req, reply) {
+  if (ALLOW_LIST) {
+    const rawIp = req.socket.remoteAddress || "";
+    const ip = rawIp.startsWith("::ffff:") ? rawIp.slice(7) : rawIp;
+    const family = net.isIPv6(ip) ? "ipv6" : (net.isIPv4(ip) ? "ipv4" : null);
+    if (!family || !ALLOW_LIST.check(ip, family)) {
+      reply({ ok: false, error: "forbidden" }, 403);
+      return false;
+    }
+  }
+  if (AUTH_TOKEN) {
+    const auth = String(req.headers.authorization || "");
+    const tok = auth.slice(0, 7).toLowerCase() === "bearer "
+      ? auth.slice(7).trim()
+      : String(req.headers["x-cdp-token"] || "").trim();
+    if (!timingSafeEqualStr(tok, AUTH_TOKEN)) {
+      reply({ ok: false, error: "unauthorized" }, 401, { "WWW-Authenticate": "Bearer" });
+      return false;
+    }
+  }
+  return true;
+}
+
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, "http://127.0.0.1");
   const q = Object.fromEntries(u.searchParams);
-  const reply = (obj, code = 200) => {
+  const reply = (obj, code = 200, extraHeaders = {}) => {
     const body = Buffer.from(JSON.stringify(obj), "utf8");
-    res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Content-Length": body.length });
+    res.writeHead(code, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": body.length,
+      ...extraHeaders,
+    });
     res.end(body);
   };
+
+  if (!checkAccess(req, reply)) return undefined;
 
   try {
     if (u.pathname !== "/status") {
@@ -356,10 +576,21 @@ const server = http.createServer(async (req, res) => {
     }
     return reply({ ok: false, error: "unknown path" }, 404);
   } catch (e) {
+    if (e instanceof BadRequestError) {
+      return reply({ ok: false, error: e.message }, 400);
+    }
     return reply({ ok: false, state: cdp.state, error: `${e.name}: ${e.message}` }, 500);
   }
 });
 
-server.listen(HTTP_PORT, "127.0.0.1", () => {
-  console.log(`[daemon] http://127.0.0.1:${HTTP_PORT}  DevToolsActivePort=${PORT_FILE}`);
+server.listen(HTTP_PORT, HTTP_HOST, () => {
+  if (!cfg.isLoopback) {
+    const authDesc = AUTH_TOKEN ? "token" : "DISABLED (--no-auth)";
+    const ipsDesc = cfg.allowIpsRaw || "*";
+    console.log(
+      `[WARN] listening on non-loopback ${HTTP_HOST}:${HTTP_PORT} ` +
+      `(auth=${authDesc}, allow_ips=${ipsDesc}, shot_dir=${SHOT_DIR})`,
+    );
+  }
+  console.log(`[daemon] http://${HTTP_HOST}:${HTTP_PORT}  DevToolsActivePort=${PORT_FILE}`);
 });
