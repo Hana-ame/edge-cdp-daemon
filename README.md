@@ -79,7 +79,8 @@ curl -H "Authorization: Bearer your-secret" "http://<HOST_IP>:9411/status"
 | `GET /use?target=<id>` | 切换后续命令作用的标签页 |
 | `GET /open?url=<url>&shot=<file>` | 新开标签 → 导航 → 等加载完成（可选截图） |
 | `GET /nav?url=<url>&shot=<file>` | 当前标签导航（可选截图） |
-| `GET /js?expr=<code>` | 在当前标签执行 JS，`returnByValue` + `awaitPromise` |
+| `GET /js?expr=<code>[&timeout=<sec>]` | 在当前标签执行 JS，`returnByValue` + `awaitPromise`；默认超时 20 秒（`CDP_JS_TIMEOUT`），超时返回 504 且**不会断开 WebSocket** |
+| `POST /js`（JSON） | 请求体 `{"expr":"...", "timeout":20, "awaitPromise":true}`，适合较长表达式，避免 GET 查询串过长触发 431 |
 | `GET /shot?path=<file>` | 当前标签截图（PNG） |
 | `GET /cookies` | 浏览器级 cookie 统计（总数 / 域名数 / Top 20 域名） |
 | `GET /quit` | 退出守护进程 |
@@ -99,6 +100,8 @@ curl -H "Authorization: Bearer your-secret" "http://<HOST_IP>:9411/status"
 | `--no-auth` | `CDP_INSECURE_NO_AUTH` | 关闭 | 允许非本机无令牌监听（危险，仅限隔离内网） |
 | — | `CDP_DEVTOOLS_PORT_FILE` | Edge 稳定版默认目录 | `DevToolsActivePort` 路径 |
 | — | `CDP_CONNECT_TIMEOUT` | `600` 秒 / `600000` 毫秒 | 等待人工确认的握手超时 |
+| — | `CDP_COMMAND_TIMEOUT` | `15000` 毫秒 | 单条 CDP 命令超时；超时不会断开 WebSocket |
+| — | `CDP_JS_TIMEOUT` | `20000` 毫秒 | `/js` 默认超时，可由 `timeout` 参数（秒）覆盖 |
 
 ## 协议细节（踩过的坑）
 
@@ -111,6 +114,7 @@ curl -H "Authorization: Bearer your-secret" "http://<HOST_IP>:9411/status"
 - **`localhost` 可能解析到 `::1`**：浏览器只监听 `127.0.0.1`，连接拒绝。统一用 `127.0.0.1`。
 - **`/js` 特殊字符**：查询串里的 `+`、`&`、`#`、空格要 URL 编码，否则表达式被截断。用 `curl --get --data-urlencode "expr=..."` 最稳。
 - **选中的标签被关掉不会掉线**：浏览器返回的 JSON-RPC error（如 `-32001 Session with given id not found`）是协议层错误，WebSocket 仍然健康 —— 守护进程**不会**关闭重连，而是清掉失效 `sessionId`、自动 attach 到一个还活着的标签重试一次。只有真正的传输层异常（socket 断开 / 读失败 / 帧损坏）才 drop + 重连；重连意味着新建 WebSocket，会让 Edge 再弹一次人工确认。
+- **单条命令超时不会卡死整个守护进程**：Node 版用单独的读循环按 id 派发响应，允许同时有多条在途 CDP 命令。某条命令（例如页面里永远不 resolve 的 `Runtime.evaluate`）超时后只返回 504 并从 pending 中移除，迟到的响应会被忽略；WebSocket 保持不动，不会触发重新授权，`/status` 与其他请求仍可立即响应。
 
 ## 测试
 

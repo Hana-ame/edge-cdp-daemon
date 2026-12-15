@@ -26,6 +26,8 @@
  *   CDP_INSECURE_NO_AUTH    设为 1/true 允许非本机无令牌监听, 慎用 (--no-auth)
  *   CDP_DEVTOOLS_PORT_FILE  DevToolsActivePort 路径, 默认 Edge 稳定版默认目录
  *   CDP_CONNECT_TIMEOUT     握手等待人工确认的毫秒数, 默认 600000
+ *   CDP_COMMAND_TIMEOUT     单条 CDP 命令超时毫秒数, 默认 15000（超时不会断开连接）
+ *   CDP_JS_TIMEOUT          /js 默认超时毫秒数, 默认 20000；可用 ?timeout=<秒> 覆盖
  */
 import net from "node:net";
 import http from "node:http";
@@ -184,6 +186,8 @@ function loadConfig() {
     host,
     port,
     connectTimeout: Number(process.env.CDP_CONNECT_TIMEOUT || 600000),
+    commandTimeout: Math.max(1000, Number(process.env.CDP_COMMAND_TIMEOUT || 15000) || 15000),
+    jsTimeout: Math.max(1000, Number(process.env.CDP_JS_TIMEOUT || 20000) || 20000),
     token,
     allowList,
     allowIpsRaw,
@@ -198,6 +202,8 @@ const PORT_FILE = cfg.portFile;
 const HTTP_HOST = cfg.host;
 const HTTP_PORT = cfg.port;
 const CONNECT_TIMEOUT = cfg.connectTimeout;
+const COMMAND_TIMEOUT = cfg.commandTimeout;
+const JS_TIMEOUT = cfg.jsTimeout;
 const AUTH_TOKEN = cfg.token;
 const ALLOW_LIST = cfg.allowList;
 const SHOT_DIR = cfg.shotDir;
@@ -274,16 +280,30 @@ class WS {
 
     let acc = Buffer.alloc(0);
     const rest2 = await new Promise((res, rej) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        sock.off("data", onData);
+        sock.off("error", onErr);
+        sock.off("close", onClose);
+      };
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fn(val);
+      };
       const onData = (d) => {
         acc = Buffer.concat([acc, d]);
         const i = acc.indexOf("\r\n\r\n");
-        if (i >= 0) {
-          sock.off("data", onData);
-          res([acc.subarray(0, i).toString("utf8"), acc.subarray(i + 4)]);
-        }
+        if (i >= 0) done(res, [acc.subarray(0, i).toString("utf8"), acc.subarray(i + 4)]);
       };
+      const onErr = (e) => done(rej, e);
+      const onClose = () => done(rej, new Error("握手连接已关闭"));
+      const timer = setTimeout(() => done(rej, new Error("handshake timeout")), timeout);
       sock.on("data", onData);
-      sock.once("error", rej);
+      sock.once("error", onErr);
+      sock.once("close", onClose);
     });
     const [head, leftover] = rest2;
     if (!/ 101 /.test(head)) throw new Error("握手失败: " + head.slice(0, 300));
@@ -349,22 +369,67 @@ class CDP {
     this.target = null;
     this.state = "connecting";
     this.err = "";
-    this.chain = Promise.resolve();
+    // 并发在途命令表：id -> { resolve, reject, timer, method, session }
+    // 读循环按 id 派发响应，因此单条命令（例如卡住的 awaitPromise）超时不会堵死后续请求。
+    this.pending = new Map();
+    this.useChain = Promise.resolve();
     this._connectLoop();
+  }
+
+  _rejectAllPending(err) {
+    for (const [, p] of this.pending) {
+      if (p.timer) clearTimeout(p.timer);
+      try { p.reject(err instanceof Error ? err : new Error(String(err))); } catch { /* ignore */ }
+    }
+    this.pending.clear();
+  }
+
+  async _readLoop(ws) {
+    try {
+      for (;;) {
+        const raw = await ws.recvText();
+        let msg;
+        try { msg = JSON.parse(raw); } catch { continue; }
+        if (msg.id == null) continue; // CDP event，忽略
+        const p = this.pending.get(msg.id);
+        if (!p) continue; // 已超时的命令，迟到的响应直接丢弃
+        this.pending.delete(msg.id);
+        if (p.timer) clearTimeout(p.timer);
+        if (msg.error) {
+          const err = new CdpProtocolError(p.method, msg.error);
+          if (p.session && p.session === this.session && err.sessionLost) {
+            this.session = null;
+            this.target = null;
+          }
+          p.reject(err);
+        } else {
+          p.resolve(msg.result || {});
+        }
+      }
+    } catch (e) {
+      if (this.ws === ws) this.drop(`${e.name}: ${e.message}`);
+      else this._rejectAllPending(e);
+    }
   }
 
   async _connectLoop() {
     for (;;) {
       if (this.ws) { await sleep(1000); continue; }
       this.state = "connecting"; this.err = "";
+      let ws = null;
       try {
         const lines = fs.readFileSync(PORT_FILE, "utf8").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-        const ws = await WS.connect(`ws://127.0.0.1:${lines[0]}${lines[1]}`, CONNECT_TIMEOUT);
+        ws = await WS.connect(`ws://127.0.0.1:${lines[0]}${lines[1]}`, CONNECT_TIMEOUT);
         this.ws = ws; this.session = null; this.target = null;
-        const v = await this.send("Browser.getVersion");
+        this._readLoop(ws);
+        const v = await this.send("Browser.getVersion", {}, null, COMMAND_TIMEOUT);
+        if (this.ws !== ws) continue;
         this.state = "up";
         console.log(`[daemon] connected: ${v.product} @ port ${lines[0]}`);
       } catch (e) {
+        if (ws) { try { ws.close(); } catch { /* ignore */ } }
+        if (this.ws === ws) this.ws = null;
+        this._rejectAllPending(e);
         this.state = "down"; this.err = `${e.name}: ${e.message}`;
         console.log(`[daemon] connect failed: ${this.err}`);
         await sleep(5000);
@@ -373,47 +438,50 @@ class CDP {
   }
 
   drop(why) {
-    if (this.ws) this.ws.close();
+    const ws = this.ws;
     this.ws = null;
+    if (ws) { try { ws.close(); } catch { /* ignore */ } }
     this.state = "down"; this.err = why;
+    this._rejectAllPending(new Error(`连接已断开: ${why}`));
     console.log(`[daemon] dropped: ${why}`);
   }
 
-  /** 串行化: 同一时刻只有一个 CDP 命令在飞 */
-  send(method, params = {}, session = null) {
-    const run = async () => {
-      if (!this.ws) throw new Error("尚未连接到浏览器（等待人工确认）");
+  /**
+   * 并发发送：按 id 匹配响应，每条命令有独立超时。
+   * 超时只拒绝当前 Promise 并从 pending 中移除，不关闭 WebSocket（关闭会触发重新授权）。
+   */
+  send(method, params = {}, session = null, timeoutMs = COMMAND_TIMEOUT) {
+    return new Promise((resolve, reject) => {
+      const ws = this.ws;
+      if (!ws) {
+        reject(new Error("尚未连接到浏览器（等待人工确认）"));
+        return;
+      }
       this.id += 1;
       const id = this.id;
       const msg = { id, method, params };
       if (session) msg.sessionId = session;
-      // 只有真正的传输层异常（断连 / 读超时 / 帧损坏）才 drop 并重连。
-      // 浏览器返回的 JSON-RPC error（如 -32001 会话已失效）不关闭 WebSocket ——
-      // 重连会新建连接，而 Edge 每条新连接都要人工点一次「允许」。
-      let m = null;
+      const entry = { resolve, reject, method, session, timer: null };
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        entry.timer = setTimeout(() => {
+          if (this.pending.get(id) !== entry) return;
+          this.pending.delete(id);
+          const e = new Error(`CDP 命令超时（${method}，${timeoutMs}ms）`);
+          e.name = "CdpTimeoutError";
+          e.isTimeout = true;
+          reject(e);
+        }, timeoutMs);
+      }
+      this.pending.set(id, entry);
       try {
-        this.ws.sendText(JSON.stringify(msg));
-        for (;;) {
-          const r = JSON.parse(await this.ws.recvText());
-          if (r.id === id) { m = r; break; }
-        }
+        ws.sendText(JSON.stringify(msg));
       } catch (e) {
-        this.drop(`${e.name}: ${e.message}`);
-        throw e;
+        if (entry.timer) clearTimeout(entry.timer);
+        this.pending.delete(id);
+        if (this.ws === ws) this.drop(`${e.name}: ${e.message}`);
+        reject(e);
       }
-      if (m.error) {
-        const err = new CdpProtocolError(method, m.error);
-        if (session && session === this.session && err.sessionLost) {
-          this.session = null;
-          this.target = null;
-        }
-        throw err;
-      }
-      return m.result || {};
-    };
-    const p = this.chain.then(run, run);
-    this.chain = p.catch(() => {});
-    return p;
+    });
   }
 
   async attach(targetId) {
@@ -430,16 +498,21 @@ class CDP {
   }
 
   async use(targetId) {
-    if (targetId) return this.attach(targetId);
-    if (!this.session) {
-      const ts = await this.send("Target.getTargets");
-      const pages = ts.targetInfos.filter((t) => t.type === "page");
-      const tid = pages.length
-        ? pages[0].targetId
-        : (await this.send("Target.createTarget", { url: "about:blank" })).targetId;
-      await this.attach(tid);
-    }
-    return this.session;
+    const run = async () => {
+      if (targetId) return this.attach(targetId);
+      if (!this.session) {
+        const ts = await this.send("Target.getTargets");
+        const pages = ts.targetInfos.filter((t) => t.type === "page");
+        const tid = pages.length
+          ? pages[0].targetId
+          : (await this.send("Target.createTarget", { url: "about:blank" })).targetId;
+        await this.attach(tid);
+      }
+      return this.session;
+    };
+    const p = this.useChain.then(run, run);
+    this.useChain = p.catch(() => {});
+    return p;
   }
 
   /**
@@ -463,7 +536,7 @@ class CDP {
       try {
         const done = await this.withSession(async (s) => {
           const r = await this.send("Runtime.evaluate",
-            { expression: "document.readyState", returnByValue: true }, s);
+            { expression: "document.readyState", returnByValue: true }, s, 5000);
           return r.result?.value === "complete";
         });
         if (done) return true;
@@ -478,7 +551,7 @@ class CDP {
       + "chars:document.body?document.body.innerText.length:0,"
       + "text:document.body?document.body.innerText.replace(/\\s+/g,' ').slice(0,300):''})";
     const r = await this.withSession((s) => this.send("Runtime.evaluate",
-      { expression: expr, returnByValue: true }, s));
+      { expression: expr, returnByValue: true }, s, Math.max(COMMAND_TIMEOUT, 8000)));
     return JSON.parse(r.result.value);
   }
 
@@ -499,7 +572,8 @@ class CDP {
 
   async shot(file) {
     const out = this._resolveShotPath(file);
-    const r = await this.withSession((s) => this.send("Page.captureScreenshot", { format: "png" }, s));
+    const r = await this.withSession((s) => this.send("Page.captureScreenshot",
+      { format: "png" }, s, Math.max(COMMAND_TIMEOUT, 20000)));
     fs.writeFileSync(out, Buffer.from(r.data, "base64"));
     return out;
   }
@@ -544,10 +618,29 @@ function checkAccess(req, reply) {
   return true;
 }
 
-const server = http.createServer(async (req, res) => {
+function readBody(req, limit = 2 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > limit) {
+        reject(new BadRequestError("request body too large"));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+// 允许大的 GET expr（默认 16KB 限制太容易触发 431）；更推荐 POST /js JSON body。
+const server = http.createServer({ maxHeaderSize: 128 * 1024 }, async (req, res) => {
   const u = new URL(req.url, "http://127.0.0.1");
   const q = Object.fromEntries(u.searchParams);
   const reply = (obj, code = 200, extraHeaders = {}) => {
+    if (res.writableEnded) return;
     const body = Buffer.from(JSON.stringify(obj), "utf8");
     res.writeHead(code, {
       "Content-Type": "application/json; charset=utf-8",
@@ -560,6 +653,15 @@ const server = http.createServer(async (req, res) => {
   if (!checkAccess(req, reply)) return undefined;
 
   try {
+    let postBody = null;
+    if (req.method === "POST" && u.pathname === "/js") {
+      const raw = await readBody(req);
+      try {
+        postBody = raw.trim() ? JSON.parse(raw) : {};
+      } catch {
+        return reply({ ok: false, error: "invalid JSON body" }, 400);
+      }
+    }
     if (u.pathname !== "/status") {
       const ms = Number(q.wait || 240) * 1000;
       if (!(await waitReady(ms))) {
@@ -571,14 +673,17 @@ const server = http.createServer(async (req, res) => {
       let pages = [];
       if (cdp.ws) {
         try {
-          const ts = await cdp.send("Target.getTargets");
+          const ts = await cdp.send("Target.getTargets", {}, null, 1000);
           pages = ts.targetInfos.filter((t) => t.type === "page").map((t) => ({ title: t.title, url: t.url }));
-        } catch { /* ignore */ }
+        } catch { /* 浏览器无响应也不影响状态返回 */ }
       }
-      return reply({ ok: cdp.state === "up", state: cdp.state, error: cdp.err, current: cdp.target, pages });
+      return reply({
+        ok: cdp.state === "up", state: cdp.state, error: cdp.err,
+        current: cdp.target, pages, pending: cdp.pending.size,
+      });
     }
     if (p === "/targets") {
-      const ts = await cdp.send("Target.getTargets");
+      const ts = await cdp.send("Target.getTargets", {}, null, 8000);
       return reply({
         ok: true,
         targets: ts.targetInfos.filter((t) => t.type === "page")
@@ -599,9 +704,24 @@ const server = http.createServer(async (req, res) => {
       return reply({ ok: true, ...meta });
     }
     if (p === "/js") {
+      const body = postBody || {};
+      const expr = body.expr != null ? body.expr : (q.expr != null ? q.expr : "1");
+      let timeoutMs = JS_TIMEOUT;
+      const rawTimeout = body.timeout != null ? body.timeout : q.timeout;
+      if (rawTimeout != null && rawTimeout !== "") {
+        const sec = Number(rawTimeout);
+        if (Number.isFinite(sec) && sec > 0) {
+          timeoutMs = Math.min(300000, Math.max(1000, Math.round(sec * 1000)));
+        }
+      }
+      const awaitPromise = body.awaitPromise != null ? !!body.awaitPromise : q.await !== "0";
+      const t0 = Date.now();
       const r = await cdp.withSession((s) => cdp.send("Runtime.evaluate",
-        { expression: q.expr || "1", returnByValue: true, awaitPromise: true }, s));
-      return reply({ ok: true, value: r.result?.value, type: r.result?.type, desc: r.result?.description });
+        { expression: String(expr), returnByValue: true, awaitPromise }, s, timeoutMs));
+      return reply({
+        ok: true, value: r.result?.value, type: r.result?.type, desc: r.result?.description,
+        elapsedMs: Date.now() - t0,
+      });
     }
     if (p === "/shot") return reply({ ok: true, path: await cdp.shot(q.path || "shot.png") });
     if (p === "/cookies") {
@@ -624,6 +744,9 @@ const server = http.createServer(async (req, res) => {
     if (e instanceof BadRequestError) {
       return reply({ ok: false, error: e.message }, 400);
     }
+    if (e && e.isTimeout) {
+      return reply({ ok: false, state: cdp.state, timeout: true, error: e.message }, 504);
+    }
     return reply({ ok: false, state: cdp.state, error: `${e.name}: ${e.message}` }, 500);
   }
 });
@@ -637,5 +760,8 @@ server.listen(HTTP_PORT, HTTP_HOST, () => {
       `(auth=${authDesc}, allow_ips=${ipsDesc}, shot_dir=${SHOT_DIR})`,
     );
   }
-  console.log(`[daemon] http://${HTTP_HOST}:${HTTP_PORT}  DevToolsActivePort=${PORT_FILE}`);
+  console.log(
+    `[daemon] http://${HTTP_HOST}:${HTTP_PORT}  DevToolsActivePort=${PORT_FILE} ` +
+    `(cmdTimeout=${COMMAND_TIMEOUT}ms, jsTimeout=${JS_TIMEOUT}ms, concurrent reader)`,
+  );
 });
