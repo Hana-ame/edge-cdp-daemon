@@ -703,29 +703,44 @@ const server = http.createServer({ maxHeaderSize: 128 * 1024 }, async (req, res)
       });
     }
     if (p === "/use") return reply({ ok: true, session: await cdp.use(q.target) });
-    // 全能力透传：任意 CDP 方法（含 Input.* / Target.* / Page.* / Network.* ...）
-    //   POST /cdp  {"method":"Input.dispatchMouseEvent","params":{...},"target":"<id>"|"session":"<sid>","timeout":30}
-    //   GET  /cdp?method=Browser.getVersion&params=<urlencoded json>&session=<sid>&timeout=<秒>
+    // 万能透传：/cdp 不设白名单，任意 CDP 域名/方法原样转发（Input.* / Target.* / Page.* / Network.* / DOM.* /
+    // Browser.* / Emulation.* / Storage.* / Fetch.* ... 全部可用），走同一条已授权 WebSocket。
+    //   POST /cdp  {"method":"Input.dispatchMouseEvent","params":{...},
+    //               "sessionId":"<sid>"(或 session:") | "target":"<id>"(自动 attach),
+    //               "timeoutMs":30000}(或 timeout:<秒>)
+    //   GET  /cdp?method=Browser.getVersion&params=<urlencoded json>&sessionId=<sid>&target=<id>&timeoutMs=...
+    // 返回 {"ok":true,"result":<CDP 原始 result>}；CDP 返回错误时 {"ok":false,"cdpError":{"code":..,"message":..}}
     if (p === "/cdp") {
       let payload = postBody;
       if (!payload) {
-        if (q.method) {
-          payload = { method: q.method, params: q.params ? JSON.parse(q.params) : {}, session: q.session, target: q.target, timeout: q.timeout };
-        } else {
-          return reply({ ok: false, error: "missing method" }, 400);
-        }
+        if (!q.method) return reply({ ok: false, error: "missing method" }, 400);
+        payload = {
+          method: q.method,
+          params: q.params ? JSON.parse(q.params) : {},
+          sessionId: q.sessionId ?? q.session ?? null,
+          target: q.target || null,
+          timeoutMs: q.timeoutMs ?? q.timeout,
+        };
       }
-      const { method, params = {}, session = null, target = null } = payload;
+      const { method, params = {}, target = null } = payload;
       if (!method) return reply({ ok: false, error: "missing method" }, 400);
-      let sid = session || null;
-      if (!sid && target) {
-        sid = (await cdp.send("Target.attachToTarget", { targetId: target, flatten: true })).sessionId;
+      let sid = payload.sessionId ?? payload.session ?? null;
+      if (!sid && target) sid = (await cdp.send("Target.attachToTarget", { targetId: target, flatten: true })).sessionId;
+      const rawTo = payload.timeoutMs ?? payload.timeout;
+      let to = Math.max(COMMAND_TIMEOUT, 30000);
+      if (rawTo != null && rawTo !== "") {
+        const n = Number(rawTo);
+        if (Number.isFinite(n) && n > 0) to = Math.min(600000, Math.max(500, payload.timeoutMs != null ? n : n * 1000));
       }
-      const to = payload.timeout != null
-        ? Math.min(300000, Math.max(500, Number(payload.timeout) * 1000))
-        : Math.max(COMMAND_TIMEOUT, 30000);
-      const r = await cdp.send(method, params, sid || undefined, to);
-      return reply({ ok: true, result: r });
+      try {
+        const r = await cdp.send(method, params, sid || undefined, to);
+        return reply({ ok: true, result: r });
+      } catch (e) {
+        if (e instanceof CdpProtocolError) {
+          return reply({ ok: false, cdpError: { code: e.code ?? null, message: e.cdpMessage || String(e) } });
+        }
+        throw e;
+      }
     }
     if (p === "/session") {
       const sid = await cdp.use(q.target);

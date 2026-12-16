@@ -84,10 +84,10 @@ curl -H "Authorization: Bearer your-secret" "http://<HOST_IP>:9411/status"
 | `GET /shot?path=<file>` | 当前标签截图（PNG） |
 | `GET /cookies` | 浏览器级 cookie 统计（总数 / 域名数 / Top 20 域名）；`?full=1` 返回全部 cookie 明细 |
 | `GET /targets?all=1` | 列出所有 target（含非 page，附 type / attached） |
-| `GET|POST /cdp` | **全能力透传**：任意 CDP 方法。`POST /cdp` body `{"method":"Input.dispatchMouseEvent","params":{...},"target":"<id>"\|"session":"<sid>","timeout":30}`；或 `GET /cdp?method=...&params=<json>&session=<sid>&timeout=<秒>`。走同一条已授权 WebSocket，不会触发新的 Edge 确认弹窗 |
+| `GET|POST /cdp` | **万能透传（无白名单）**：任意 CDP 方法原样转发。`POST /cdp` body `{"method":"Input.dispatchMouseEvent","params":{...},"sessionId":"<sid>"\|"target":"<id>","timeoutMs":30000}`（`timeoutMs` 毫秒，`timeout` 秒）；或 `GET /cdp?method=...&params=<json>&sessionId=<sid>&target=<id>&timeoutMs=...`。走同一条已授权 WebSocket，不触发新的 Edge 确认弹窗 |
 | `GET /quit` | 退出守护进程 |
 
-> `/cdp` 说明：`target` 给出时会先 `Target.attachToTarget {flatten:true}` 拿 session 再发命令（适合一次性操作）；`session` 则是复用 `/use` 返回的 sessionId。返回 `{"ok":true,"result":<CDP 原始 result>}`。因为有它，往页面里注入**受信任**输入（`Input.dispatchMouseEvent` / `Input.insertText` / `Input.dispatchKeyEvent`）不再需要另开 WebSocket（另开必弹确认框）。
+> `/cdp` 说明：除 `method` 必填外不做任何方法白名单校验，`Input.* / Target.* / Page.* / Network.* / DOM.* / Browser.* / Emulation.* / Storage.* / Fetch.*` 等全部可用；未给 `sessionId` 时命令发到浏览器级上下文。给 `target`（页面 targetId）会先 `Target.attachToTarget {flatten:true}` 拿 session 再发；`sessionId` 复用 `/use`、`/session` 返回的。成功返回 `{"ok":true,"result":<CDP 原始 result>}`，CDP 返回协议错误时 `{"ok":false,"cdpError":{"code":..,"message":..}}`。默认超时 30 秒或 `CDP_COMMAND_TIMEOUT`（取大者），可在 body 里覆盖（上限 600 秒）。因为有它，往页面里注入**受信任**输入（`Input.dispatchMouseEvent` / `Input.insertText` / `Input.dispatchKeyEvent`）不再需要另开 WebSocket（另开必弹确认框）。
 
 除 `/status` 外，其余接口在连接未就绪时最多等待 `?wait=<秒>`（默认 240）让浏览器完成确认，超时返回 503。
 
