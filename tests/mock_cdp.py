@@ -7,11 +7,16 @@ import os
 import struct
 import sys
 import threading
+import time
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9987
 STATE = {"targets": [{"targetId": "T1", "type": "page", "title": "Mock Page",
                       "url": "https://mock.local/"}], "seq": 1,
          "sessions": {}, "conns": 0}
+
+
+class MockHang(Exception):
+    """测试用：不回复这条命令。"""
 
 
 class MockError(Exception):
@@ -94,6 +99,11 @@ def handle(msg):
         return {}
     if m == "Runtime.evaluate":
         e = p.get("expression", "")
+        if e == "__hang__":  # 测试用：永不回复，验证命令超时不会锁死守护进程
+            raise MockHang()
+        if e == "__slow__":
+            time.sleep(3)  # 测试用：超时后才响应，验证迟到响应会被按 id 丢弃
+            return {"result": {"type": "number", "value": 99}}
         if e == "__close__":  # 测试用：关掉本 session 绑定的标签
             tid = STATE["sessions"].get(sid)
             STATE["targets"] = [t for t in STATE["targets"] if t["targetId"] != tid]
@@ -137,6 +147,8 @@ def serve(sock):
             msg = json.loads(data)
             try:
                 out = {"id": msg["id"], "result": handle(msg)}
+            except MockHang:
+                continue
             except MockError as e:
                 out = {"id": msg["id"], "error": {"code": e.code, "message": str(e)}}
             send_text(sock, json.dumps(out))

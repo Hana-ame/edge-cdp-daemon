@@ -35,6 +35,7 @@ import ipaddress
 import json
 import os
 import re
+import select
 import socket
 import struct
 import sys
@@ -163,6 +164,17 @@ PORT_FILE = os.environ.get("CDP_DEVTOOLS_PORT_FILE", DEFAULT_PORT_FILE)
 HTTP_HOST = "127.0.0.1"
 HTTP_PORT = int(os.environ.get("CDP_DAEMON_PORT", "9411"))
 CONNECT_TIMEOUT = _parse_connect_timeout(os.environ.get("CDP_CONNECT_TIMEOUT"))
+def _ms_env(name, default_ms):
+    """与 Node 版一致：环境变量用毫秒；0/负数/留空表示不超时。返回秒。"""
+    try:
+        v = float(os.environ.get(name, "") or default_ms)
+    except ValueError:
+        v = float(default_ms)
+    return 0.0 if v <= 0 else v / 1000.0
+
+
+COMMAND_TIMEOUT = _ms_env("CDP_COMMAND_TIMEOUT", 15000)
+JS_TIMEOUT = _ms_env("CDP_JS_TIMEOUT", 20000)
 AUTH_TOKEN = ""
 ALLOW_NETS = []
 SHOT_DIR = None
@@ -184,6 +196,10 @@ class CdpProtocolError(RuntimeError):
         self.session_lost = self.code == -32001 or bool(
             re.search(r"session with given id not found|no target with given id|target closed",
                       self.cdp_message, re.I))
+
+
+class CdpTimeout(TimeoutError):
+    """单条 CDP 命令等待响应超时。不关闭 WebSocket（关掉重连会再弹一次授权确认）。"""
 
 
 class WS:
@@ -231,33 +247,61 @@ class WS:
             head += bytes([0x80 | 127]) + struct.pack(">Q", n)
         self.s.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
 
-    def _read(self, n):
-        while len(self.buf) < n:
-            chunk = self.s.recv(65536)
+    def _decode_frame(self):
+        """从缓冲里切出一个完整帧；数据不够就返回 None（剩余字节保留在 self.buf，超时后可续读）。"""
+        b = self.buf
+        if len(b) < 2:
+            return None
+        b1, b2 = b[0], b[1]
+        fin, opcode, n = b1 & 0x80, b1 & 0x0F, b2 & 0x7F
+        idx = 2
+        if n == 126:
+            if len(b) < 4:
+                return None
+            n = struct.unpack(">H", b[2:4])[0]
+            idx = 4
+        elif n == 127:
+            if len(b) < 10:
+                return None
+            n = struct.unpack(">Q", b[2:10])[0]
+            idx = 10
+        if len(b) < idx + n:
+            return None
+        payload = b[idx:idx + n]
+        self.buf = b[idx + n:]
+        return fin, opcode, payload
+
+    def recv_text(self, timeout=None):
+        """读取一条完整文本消息。timeout 秒内没读到则抛 CdpTimeout，已缓存的半帧数据不丢。"""
+        parts = []
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            while True:
+                fr = self._decode_frame()
+                if fr is None:
+                    break
+                fin, opcode, payload = fr
+                if opcode == 0x8:
+                    raise ConnectionError("收到关闭帧")
+                if opcode in (0x9, 0xA):
+                    continue  # ping/pong 忽略
+                if opcode in (0x0, 0x1, 0x2):
+                    parts.append(payload)
+                if fin:
+                    return b"".join(parts).decode("utf-8", "replace")
+            if deadline is None:
+                chunk = self.s.recv(65536)
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise CdpTimeout()
+                r, _, _ = select.select([self.s], [], [], remaining)
+                if not r:
+                    raise CdpTimeout()
+                chunk = self.s.recv(65536)
             if not chunk:
                 raise ConnectionError("连接已关闭")
             self.buf += chunk
-        out, self.buf = self.buf[:n], self.buf[n:]
-        return out
-
-    def recv_text(self):
-        parts = []
-        while True:
-            b1, b2 = self._read(2)
-            fin, opcode, n = b1 & 0x80, b1 & 0x0F, b2 & 0x7F
-            if n == 126:
-                n = struct.unpack(">H", self._read(2))[0]
-            elif n == 127:
-                n = struct.unpack(">Q", self._read(8))[0]
-            payload = self._read(n)
-            if opcode == 0x8:
-                raise ConnectionError("收到关闭帧")
-            if opcode in (0x9, 0xA):
-                continue  # ping/pong 忽略
-            if opcode in (0x0, 0x1, 0x2):
-                parts.append(payload)
-            if fin:
-                return b"".join(parts).decode("utf-8", "replace")
 
 
 class CDP:
@@ -306,7 +350,8 @@ class CDP:
             self.state, self.err = "down", why
         print(f"[daemon] dropped: {why}", flush=True)
 
-    def send(self, method, params=None, session=None):
+    def send(self, method, params=None, session=None, timeout=None):
+        timeout = COMMAND_TIMEOUT if timeout is None else timeout
         with self.lock:
             if self.ws is None:
                 raise RuntimeError("尚未连接到浏览器（等待人工确认）")
@@ -314,15 +359,24 @@ class CDP:
             msg = {"id": self.id, "method": method, "params": params or {}}
             if session:
                 msg["sessionId"] = session
-            # 只有真正的传输层异常（断连 / 读超时 / 帧损坏）才 drop 并重连。
+            # 只有真正的传输层异常（断连 / 帧损坏）才 drop 并重连。
             # 浏览器返回的 JSON-RPC error（如 -32001 会话已失效）不关闭 WebSocket ——
             # 重连会新建连接，而 Edge 每条新连接都要人工点一次「允许」。
             try:
                 self.ws.send_text(json.dumps(msg))
+                deadline = None if not timeout or timeout <= 0 else time.monotonic() + timeout
                 while True:
-                    m = json.loads(self.ws.recv_text())
+                    remain = None if deadline is None else deadline - time.monotonic()
+                    if remain is not None and remain <= 0:
+                        raise CdpTimeout(f"{method} 超时（{timeout:g}s 无响应）")
+                    m = json.loads(self.ws.recv_text(timeout=remain))
                     if m.get("id") == self.id:
                         break
+            except CdpTimeout as e:
+                # 该命令的响应可能之后才到：不 drop，下一条命令会按 id 跳过迟到响应
+                if not str(e):
+                    raise CdpTimeout(f"{method} 超时（{timeout:g}s 无响应）") from None
+                raise
             except (ConnectionError, OSError, ValueError) as e:
                 self.drop(f"{type(e).__name__}: {e}")
                 raise
@@ -480,6 +534,8 @@ class Handler(BaseHTTPRequestHandler):
             res = self.route(u.path, q)
             code = 404 if res.get("error") == "unknown path" else 200
             self._reply(res, code)
+        except CdpTimeout as e:
+            self._reply({"ok": False, "timeout": True, "state": cdp.state, "error": str(e)}, 504)
         except BadRequestError as e:
             self._reply({"ok": False, "error": str(e)}, 400)
         except Exception as e:  # noqa: BLE001
@@ -515,10 +571,16 @@ class Handler(BaseHTTPRequestHandler):
                 meta["shot"] = cdp.shot(q["shot"])
             return {"ok": True, **meta}
         if path == "/js":
+            to = JS_TIMEOUT
+            if q.get("timeout"):
+                try:
+                    to = min(300.0, max(1.0, float(q["timeout"])))
+                except ValueError:
+                    raise BadRequestError("timeout 应为数字（秒）")
             r = cdp.with_session(lambda s: cdp.send(
                 "Runtime.evaluate",
                 {"expression": q.get("expr", "1"), "returnByValue": True,
-                 "awaitPromise": True}, session=s))["result"]
+                 "awaitPromise": True}, session=s, timeout=to))["result"]
             return {"ok": True, "value": r.get("value"), "type": r.get("type"),
                     "desc": r.get("description")}
         if path == "/shot":
