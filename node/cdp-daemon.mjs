@@ -666,7 +666,7 @@ const server = http.createServer({ maxHeaderSize: 128 * 1024 }, async (req, res)
 
   try {
     let postBody = null;
-    if (req.method === "POST" && u.pathname === "/js") {
+    if (req.method === "POST" && (u.pathname === "/js" || u.pathname === "/cdp")) {
       const raw = await readBody(req);
       try {
         postBody = raw.trim() ? JSON.parse(raw) : {};
@@ -696,13 +696,41 @@ const server = http.createServer({ maxHeaderSize: 128 * 1024 }, async (req, res)
     }
     if (p === "/targets") {
       const ts = await cdp.send("Target.getTargets", {}, null, 8000);
+      const list = q.all ? ts.targetInfos : ts.targetInfos.filter((t) => t.type === "page");
       return reply({
         ok: true,
-        targets: ts.targetInfos.filter((t) => t.type === "page")
-          .map((t) => ({ id: t.targetId, title: t.title, url: t.url })),
+        targets: list.map((t) => ({ id: t.targetId, type: t.type, title: t.title, url: t.url, attached: !!t.attached })),
       });
     }
     if (p === "/use") return reply({ ok: true, session: await cdp.use(q.target) });
+    // 全能力透传：任意 CDP 方法（含 Input.* / Target.* / Page.* / Network.* ...）
+    //   POST /cdp  {"method":"Input.dispatchMouseEvent","params":{...},"target":"<id>"|"session":"<sid>","timeout":30}
+    //   GET  /cdp?method=Browser.getVersion&params=<urlencoded json>&session=<sid>&timeout=<秒>
+    if (p === "/cdp") {
+      let payload = postBody;
+      if (!payload) {
+        if (q.method) {
+          payload = { method: q.method, params: q.params ? JSON.parse(q.params) : {}, session: q.session, target: q.target, timeout: q.timeout };
+        } else {
+          return reply({ ok: false, error: "missing method" }, 400);
+        }
+      }
+      const { method, params = {}, session = null, target = null } = payload;
+      if (!method) return reply({ ok: false, error: "missing method" }, 400);
+      let sid = session || null;
+      if (!sid && target) {
+        sid = (await cdp.send("Target.attachToTarget", { targetId: target, flatten: true })).sessionId;
+      }
+      const to = payload.timeout != null
+        ? Math.min(300000, Math.max(500, Number(payload.timeout) * 1000))
+        : Math.max(COMMAND_TIMEOUT, 30000);
+      const r = await cdp.send(method, params, sid || undefined, to);
+      return reply({ ok: true, result: r });
+    }
+    if (p === "/session") {
+      const sid = await cdp.use(q.target);
+      return reply({ ok: true, session: sid, target: cdp.target });
+    }
     if (p === "/open" || p === "/nav") {
       if (p === "/open") {
         const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
@@ -738,6 +766,7 @@ const server = http.createServer({ maxHeaderSize: 128 * 1024 }, async (req, res)
     if (p === "/shot") return reply({ ok: true, path: await cdp.shot(q.path || "shot.png") });
     if (p === "/cookies") {
       const { cookies = [] } = await cdp.send("Storage.getCookies");
+      if (q.full) return reply({ ok: true, total: cookies.length, cookies });
       const dom = {};
       for (const c of cookies) {
         const d = c.domain.replace(/^\./, "");
