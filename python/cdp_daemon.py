@@ -416,6 +416,17 @@ class CDP:
 cdp = None
 
 
+class QuietHTTPServer(ThreadingHTTPServer):
+    """短连接客户端提前断开（RST/管道关闭）属正常现象，吞掉这类 traceback 噪音。"""
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError,
+                            BrokenPipeError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -547,7 +558,7 @@ def main():
             flush=True,
         )
     print(f"[daemon] http://{HTTP_HOST}:{HTTP_PORT}  DevToolsActivePort={PORT_FILE}", flush=True)
-    ThreadingHTTPServer((HTTP_HOST, HTTP_PORT), Handler).serve_forever()
+    QuietHTTPServer((HTTP_HOST, HTTP_PORT), Handler).serve_forever()
 
 
 if __name__ == "__main__":
