@@ -26,7 +26,7 @@
   CDP_SHOT_DIR            截图输出目录限制，非本机监听时默认当前目录（--shot-dir）
   CDP_INSECURE_NO_AUTH    设为 1/true 允许非本机无令牌监听，慎用（--no-auth）
   CDP_DEVTOOLS_PORT_FILE  DevToolsActivePort 文件路径，默认 Edge 稳定版默认目录
-  CDP_CONNECT_TIMEOUT     握手等待人工确认的秒数，默认 600
+  CDP_CONNECT_TIMEOUT     握手等待人工确认的秒数，默认 0 = 永久等待（不超时）；>0 才限时
 """
 import argparse
 import base64
@@ -77,6 +77,18 @@ def _parse_allow_ips(raw):
             continue
         nets.append(ipaddress.ip_network(item, strict=False))
     return nets
+
+
+def _parse_connect_timeout(raw):
+    """握手等待人工确认的超时（秒）。0 / 负数 / inf / forever / 留空 → None = 永久等待。"""
+    s = (raw or "").strip().lower()
+    if s in ("", "0", "inf", "infinity", "forever", "never", "none"):
+        return None
+    try:
+        v = float(s)
+    except ValueError:
+        raise SystemExit(f"无效的 CDP_CONNECT_TIMEOUT: {raw!r}（秒数，0 或留空表示永久等待）")
+    return v if v > 0 else None
 
 
 def _parse_config(argv=None):
@@ -137,7 +149,7 @@ def _parse_config(argv=None):
         "port_file": os.environ.get("CDP_DEVTOOLS_PORT_FILE", DEFAULT_PORT_FILE),
         "host": host,
         "port": port,
-        "connect_timeout": float(os.environ.get("CDP_CONNECT_TIMEOUT", "600")),
+        "connect_timeout": _parse_connect_timeout(os.environ.get("CDP_CONNECT_TIMEOUT")),
         "token": token,
         "allow_nets": allow_nets,
         "allow_ips_raw": allow_ips_raw,
@@ -150,7 +162,7 @@ def _parse_config(argv=None):
 PORT_FILE = os.environ.get("CDP_DEVTOOLS_PORT_FILE", DEFAULT_PORT_FILE)
 HTTP_HOST = "127.0.0.1"
 HTTP_PORT = int(os.environ.get("CDP_DAEMON_PORT", "9411"))
-CONNECT_TIMEOUT = float(os.environ.get("CDP_CONNECT_TIMEOUT", "600"))
+CONNECT_TIMEOUT = _parse_connect_timeout(os.environ.get("CDP_CONNECT_TIMEOUT"))
 AUTH_TOKEN = ""
 ALLOW_NETS = []
 SHOT_DIR = None
@@ -204,6 +216,8 @@ class WS:
         status = head.split(b"\r\n")[0].decode("utf-8", "replace")
         if " 101 " not in status + " ":
             raise ConnectionError("握手失败: " + head.decode("utf-8", "replace")[:300])
+        # 握手完成后取消读超时：连接可能长时间空闲，不能因 idle 被 drop（drop 重连会再弹确认）
+        self.s.settimeout(None)
 
     def send_text(self, text):
         data = text.encode()

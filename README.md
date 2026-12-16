@@ -42,7 +42,7 @@ python python/cdp_daemon.py
 node node/cdp-daemon.mjs
 ```
 
-首次启动会建立 WebSocket，**此时浏览器弹一次确认，点允许**。之后进程活着就一直用这条连接。
+首次启动会建立 WebSocket，**此时浏览器弹一次确认，点允许**。之后进程活着就一直用这条连接。等确认默认**无限等待**（`CDP_CONNECT_TIMEOUT` 默认 `0`），放多久点都行；握手完成后读超时会取消，连接空闲多久都不会被 drop。
 
 ```bash
 curl "http://127.0.0.1:9411/status"
@@ -99,7 +99,7 @@ curl -H "Authorization: Bearer your-secret" "http://<HOST_IP>:9411/status"
 | `--shot-dir <dir>` | `CDP_SHOT_DIR` | 非本机时默认当前目录 | 限制截图写入目录，防止路径穿越 |
 | `--no-auth` | `CDP_INSECURE_NO_AUTH` | 关闭 | 允许非本机无令牌监听（危险，仅限隔离内网） |
 | — | `CDP_DEVTOOLS_PORT_FILE` | Edge 稳定版默认目录 | `DevToolsActivePort` 路径 |
-| — | `CDP_CONNECT_TIMEOUT` | `600` 秒 / `600000` 毫秒 | 等待人工确认的握手超时 |
+| — | `CDP_CONNECT_TIMEOUT` | `0`（永久等待） | 等待人工确认的握手超时（秒 / 毫秒）；`0`、负数、`inf`、`forever`、留空 = 不超时，一直等到点允许 |
 | — | `CDP_COMMAND_TIMEOUT` | `15000` 毫秒 | 单条 CDP 命令超时；超时不会断开 WebSocket |
 | — | `CDP_JS_TIMEOUT` | `20000` 毫秒 | `/js` 默认超时，可由 `timeout` 参数（秒）覆盖 |
 

@@ -25,7 +25,7 @@
  *   CDP_SHOT_DIR            截图输出目录限制, 非本机监听时默认当前目录 (--shot-dir)
  *   CDP_INSECURE_NO_AUTH    设为 1/true 允许非本机无令牌监听, 慎用 (--no-auth)
  *   CDP_DEVTOOLS_PORT_FILE  DevToolsActivePort 路径, 默认 Edge 稳定版默认目录
- *   CDP_CONNECT_TIMEOUT     握手等待人工确认的毫秒数, 默认 600000
+ *   CDP_CONNECT_TIMEOUT     握手等待人工确认的毫秒数, 默认 0 = 永久等待（不超时）; >0 才限时
  *   CDP_COMMAND_TIMEOUT     单条 CDP 命令超时毫秒数, 默认 15000（超时不会断开连接）
  *   CDP_JS_TIMEOUT          /js 默认超时毫秒数, 默认 20000；可用 ?timeout=<秒> 覆盖
  */
@@ -134,6 +134,15 @@ function buildAllowList(raw) {
   return list;
 }
 
+/** 握手等待确认超时（毫秒）。0 / 负数 / inf / forever / 留空 → 0 = 永久等待 */
+function parseConnectTimeout(raw) {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (s === "" || s === "0" || s === "inf" || s === "infinity" || s === "forever" || s === "never" || s === "none") return 0;
+  const n = Number(s);
+  if (!Number.isFinite(n)) return 0;
+  return n > 0 ? n : 0;
+}
+
 function loadConfig() {
   const args = parseArgs(process.argv.slice(2));
   const envHost = (process.env.CDP_DAEMON_HOST || "").trim();
@@ -185,7 +194,7 @@ function loadConfig() {
     portFile: process.env.CDP_DEVTOOLS_PORT_FILE || DEFAULT_PORT_FILE,
     host,
     port,
-    connectTimeout: Number(process.env.CDP_CONNECT_TIMEOUT || 600000),
+    connectTimeout: parseConnectTimeout(process.env.CDP_CONNECT_TIMEOUT),
     commandTimeout: Math.max(1000, Number(process.env.CDP_COMMAND_TIMEOUT || 15000) || 15000),
     jsTimeout: Math.max(1000, Number(process.env.CDP_JS_TIMEOUT || 20000) || 20000),
     token,
@@ -259,11 +268,12 @@ class WS {
       : [hostport, 80];
 
     const sock = net.connect({ host, port });
-    sock.setTimeout(timeout);
+    // timeout=0 表示永久等待（等人工确认可能几分钟也可能更久），不设任何定时器
+    if (timeout > 0) sock.setTimeout(timeout);
     await new Promise((res, rej) => {
       sock.once("connect", res);
       sock.once("error", rej);
-      sock.once("timeout", () => rej(new Error("connect timeout")));
+      if (timeout > 0) sock.once("timeout", () => rej(new Error("connect timeout")));
     });
     sock.setTimeout(0);
 
@@ -282,7 +292,7 @@ class WS {
     const rest2 = await new Promise((res, rej) => {
       let settled = false;
       const cleanup = () => {
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         sock.off("data", onData);
         sock.off("error", onErr);
         sock.off("close", onClose);
@@ -300,7 +310,9 @@ class WS {
       };
       const onErr = (e) => done(rej, e);
       const onClose = () => done(rej, new Error("握手连接已关闭"));
-      const timer = setTimeout(() => done(rej, new Error("handshake timeout")), timeout);
+      const timer = timeout > 0
+        ? setTimeout(() => done(rej, new Error("handshake timeout")), timeout)
+        : null;
       sock.on("data", onData);
       sock.once("error", onErr);
       sock.once("close", onClose);
