@@ -2,6 +2,8 @@
 """edge-cdp-daemon (Python 版, 零依赖, 单文件)
 
 复用一条已授权的 Edge / Chrome 调试 WebSocket，通过本地 HTTP 提供命令接口，
+并在同一端口提供 WebSocket 转发端点（Upgrade），让 Playwright / Puppeteer 等
+标准 CDP 客户端也能直接复用这条连接，
 避免每次自动化都新建连接（新版浏览器对默认 profile 的每条调试连接都要人工确认）。
 
 前置：
@@ -17,6 +19,11 @@
   curl --get --data-urlencode "expr=document.title" "http://127.0.0.1:9411/js"
   curl "http://127.0.0.1:9411/quit"
 
+WebSocket 转发（标准 CDP 客户端直连，独占模式：同一时刻只允许一个 WS 客户端，
+期间除 /status、/quit 外的 HTTP 命令接口返回 409；客户端断开不会断上游连接）：
+  ws://127.0.0.1:9411/            # 任意路径均可，如 /devtools/browser/edge-cdp-daemon
+  curl "http://127.0.0.1:9411/json/version"   # 返回 webSocketDebuggerUrl，供 connectOverCDP 发现
+
 环境变量（命令行 flag 优先级高于环境变量）：
   CDP_DAEMON_HOST         监听地址，默认 127.0.0.1（--host）
   CDP_ALLOW_LAN           设为 1/true 时监听 0.0.0.0（--public / --listen-all）
@@ -30,6 +37,7 @@
 """
 import argparse
 import base64
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -202,6 +210,16 @@ class CdpTimeout(TimeoutError):
     """单条 CDP 命令等待响应超时。不关闭 WebSocket（关掉重连会再弹一次授权确认）。"""
 
 
+class CdpBusy(RuntimeError):
+    """WebSocket 客户端正在独占这条上游连接：HTTP 命令接口暂时不可用（返回 409）。"""
+
+
+# 守护进程内部 CDP 请求 id 从这里开始编号，与 WebSocket 客户端自己的 1,2,3... 错开，
+# 这样超时后迟到的响应转给 WS 客户端时不会和客户端自己的 id 撞号。
+CDP_ID_BASE = 1_000_000_000
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
 class WS:
     """极简 WebSocket 客户端：只支持文本帧，够 CDP 用。"""
 
@@ -304,16 +322,174 @@ class WS:
             self.buf += chunk
 
 
+def _ws_parse_frame(buf):
+    """从 buf 切出一个完整帧（客户端 → 服务端方向可能带 mask）。不完整返回 None。"""
+    if len(buf) < 2:
+        return None
+    b1, b2 = buf[0], buf[1]
+    fin, opcode, masked, n = b1 & 0x80, b1 & 0x0F, bool(b2 & 0x80), b2 & 0x7F
+    idx = 2
+    if n == 126:
+        if len(buf) < 4:
+            return None
+        n = struct.unpack(">H", buf[2:4])[0]
+        idx = 4
+    elif n == 127:
+        if len(buf) < 10:
+            return None
+        n = struct.unpack(">Q", buf[2:10])[0]
+        idx = 10
+    mask = None
+    if masked:
+        if len(buf) < idx + 4:
+            return None
+        mask = buf[idx:idx + 4]
+        idx += 4
+    if len(buf) < idx + n:
+        return None
+    payload = buf[idx:idx + n]
+    if mask:
+        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return fin, opcode, payload, buf[idx + n:]
+
+
+class WSConn:
+    """下游 WS 客户端连接（服务端方向）：发 unmasked 帧（带写锁），收帧用 _ws_parse_frame 解 mask。"""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.wlock = threading.Lock()
+        self.closed = False
+
+    def _send(self, opcode, payload=b""):
+        n = len(payload)
+        head = bytes([0x80 | opcode])
+        if n < 126:
+            head += bytes([n])
+        elif n < 65536:
+            head += bytes([126]) + struct.pack(">H", n)
+        else:
+            head += bytes([127]) + struct.pack(">Q", n)
+        with self.wlock:
+            try:
+                self.sock.sendall(head + payload)
+            except OSError:
+                pass
+
+    def send_text(self, text):
+        if not self.closed:
+            self._send(0x1, text.encode("utf-8"))
+
+    def send_pong(self, payload=b""):
+        if not self.closed:
+            self._send(0xA, payload)
+
+    def send_close(self, code=1000, reason=""):
+        if self.closed:
+            return
+        self.closed = True
+        self._send(0x8, struct.pack(">H", code) + reason.encode("utf-8")[:120])
+
+
+def _ws_bridge(cdp, rfile, conn):
+    """双向原样转发：客户端帧 → 上游 WS；上游消息 → 客户端帧。
+    客户端断开只结束借用，绝不关闭上游连接（关掉重连会再让 Edge 弹一次人工确认）。"""
+    ws = cdp.ws
+    stop = threading.Event()
+
+    def upstream_to_client():
+        parts = []
+        try:
+            while not stop.is_set():
+                while True:
+                    fr = ws._decode_frame()
+                    if fr is None:
+                        break
+                    fin, opcode, payload = fr
+                    if opcode == 0x8:
+                        raise ConnectionError("收到上游关闭帧")
+                    if opcode in (0x9, 0xA):
+                        continue
+                    if opcode in (0x0, 0x1, 0x2):
+                        parts.append(payload)
+                        if fin:
+                            raw = b"".join(parts).decode("utf-8", "replace")
+                            parts.clear()
+                            try:
+                                m = json.loads(raw)
+                            except ValueError:
+                                m = None
+                            # 丢弃守护进程自己的迟到响应（id 从 CDP_ID_BASE 起），避免和客户端的 id 串号
+                            if (isinstance(m, dict) and "method" not in m
+                                    and isinstance(m.get("id"), int) and m["id"] >= CDP_ID_BASE):
+                                continue
+                            conn.send_text(raw)
+                r, _, _ = select.select([ws.s], [], [], 0.5)
+                if not r:
+                    continue
+                chunk = ws.s.recv(65536)
+                if not chunk:
+                    raise ConnectionError("上游连接已关闭")
+                ws.buf += chunk
+        except Exception as e:  # noqa: BLE001
+            if not stop.is_set():
+                conn.send_close(1011, "upstream closed")
+                try:
+                    conn.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            stop.set()
+            if cdp.ws is ws and isinstance(e, (ConnectionError, OSError)):
+                cdp.drop(f"ws bridge: {e}")
+
+    t = threading.Thread(target=upstream_to_client, daemon=True)
+    t.start()
+    parts, buf = [], b""
+    try:
+        while not stop.is_set():
+            chunk = rfile.read1(65536)
+            if not chunk:
+                break
+            buf += chunk
+            while True:
+                fr = _ws_parse_frame(buf)
+                if fr is None:
+                    break
+                fin, opcode, payload, buf = fr
+                if opcode == 0x8:
+                    conn.send_close(1000)
+                    stop.set()
+                    break
+                if opcode == 0x9:
+                    conn.send_pong(payload)
+                    continue
+                if opcode == 0xA:
+                    continue
+                if opcode in (0x0, 0x1, 0x2):
+                    parts.append(payload)
+                    if fin:
+                        raw = b"".join(parts).decode("utf-8", "replace")
+                        parts.clear()
+                        ws.send_text(raw)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        stop.set()
+        t.join(timeout=2)
+
+
 class CDP:
     def __init__(self):
         self.lock = threading.RLock()
         self.ws = None
-        self.id = 0
+        self.id = CDP_ID_BASE
         self.session = None
         self.target = None
         self.state = "connecting"
         self.err = ""
         self.ready = threading.Event()
+        self.borrowed = False       # 上游连接正被一个 WS 客户端独占借用
+        self.version_info = {}      # Browser.getVersion 的结果，/json/version 用
         threading.Thread(target=self._connect_loop, daemon=True).start()
 
     def _connect_loop(self):
@@ -329,6 +505,7 @@ class CDP:
                 with self.lock:
                     self.ws, self.session, self.target = ws, None, None
                 v = self.send("Browser.getVersion")
+                self.version_info = v if isinstance(v, dict) else {}
                 self.state = "up"
                 self.ready.set()
                 print(f"[daemon] connected: {v.get('product')} @ port {lines[0]}", flush=True)
@@ -353,6 +530,8 @@ class CDP:
     def send(self, method, params=None, session=None, timeout=None):
         timeout = COMMAND_TIMEOUT if timeout is None else timeout
         with self.lock:
+            if self.borrowed:
+                raise CdpBusy("busy: WebSocket 客户端正在独占这条连接（断开 WS 后恢复 HTTP）")
             if self.ws is None:
                 raise RuntimeError("尚未连接到浏览器（等待人工确认）")
             self.id += 1
@@ -387,6 +566,28 @@ class CDP:
                     self.target = None
                 raise err
             return m.get("result", {})
+
+    def begin_borrow(self):
+        """把上游连接借给一个 WS 客户端：先 detach 自己的 session 再独占，借出期间 HTTP 命令一律 409。"""
+        with self.lock:
+            if self.borrowed or self.ws is None:
+                return False
+            sid = self.session
+            self.session = self.target = None
+            if sid:
+                try:
+                    self.send("Target.detachFromTarget", {"sessionId": sid}, timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
+            self.borrowed = True
+            return True
+
+    def end_borrow(self):
+        with self.lock:
+            self.borrowed = False
+            # 下游客户端可能改过 target / session，清掉让下一次 HTTP 命令重新 attach
+            self.session = None
+            self.target = None
 
     # ---------- 高层操作 ----------
     def attach(self, target_id):
@@ -498,7 +699,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _check_access(self):
+    def _check_access(self, query_token=""):
         if ALLOW_NETS:
             raw_ip = self.client_address[0]
             ip = raw_ip[7:] if raw_ip.startswith("::ffff:") else raw_ip
@@ -517,12 +718,18 @@ class Handler(BaseHTTPRequestHandler):
                 tok = auth[7:].strip()
             else:
                 tok = self.headers.get("X-CDP-Token", "").strip()
-            if not hmac.compare_digest(tok.encode("utf-8"), AUTH_TOKEN.encode("utf-8")):
+            ok = hmac.compare_digest(tok.encode("utf-8"), AUTH_TOKEN.encode("utf-8"))
+            if not ok and query_token:
+                # WS 握手的浏览器端 WebSocket 不能自定义 header，允许 ?token= 传令牌
+                ok = hmac.compare_digest(query_token.encode("utf-8"), AUTH_TOKEN.encode("utf-8"))
+            if not ok:
                 self._reply({"ok": False, "error": "unauthorized"}, 401, {"WWW-Authenticate": "Bearer"})
                 return False
         return True
 
     def do_GET(self):
+        if self.headers.get("Upgrade", "").strip().lower() == "websocket":
+            return self.handle_ws()
         if not self._check_access():
             return
         u = urlparse(self.path)
@@ -534,12 +741,50 @@ class Handler(BaseHTTPRequestHandler):
             res = self.route(u.path, q)
             code = 404 if res.get("error") == "unknown path" else 200
             self._reply(res, code)
+        except CdpBusy as e:
+            self._reply({"ok": False, "error": str(e)}, 409)
         except CdpTimeout as e:
             self._reply({"ok": False, "timeout": True, "state": cdp.state, "error": str(e)}, 504)
         except BadRequestError as e:
             self._reply({"ok": False, "error": str(e)}, 400)
         except Exception as e:  # noqa: BLE001
             self._reply({"ok": False, "state": cdp.state, "error": f"{type(e).__name__}: {e}"}, 500)
+
+    def handle_ws(self):
+        """HTTP Upgrade → 本地 WS 转发端点：把这条已授权的上游 WS 独占借给一个标准 CDP 客户端。"""
+        u = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        if not self._check_access(query_token=q.get("token", "")):
+            return
+        key = self.headers.get("Sec-WebSocket-Key", "").strip()
+        if not key:
+            return self._reply({"ok": False, "error": "missing Sec-WebSocket-Key"}, 400)
+        busy_msg = "busy: 已有 WebSocket 客户端在独占这条连接（断开后自动恢复）"
+        if cdp.borrowed:
+            return self._reply({"ok": False, "error": busy_msg}, 409)
+        try:
+            wait = float(q.get("wait", 240))
+        except ValueError:
+            wait = 240.0
+        if not cdp.ready.wait(timeout=wait):
+            return self._reply({"ok": False, "state": cdp.state,
+                                "error": "等待浏览器确认超时：" + cdp.err}, 503)
+        if not cdp.begin_borrow():
+            if cdp.ws is None:
+                return self._reply({"ok": False, "state": cdp.state, "error": "上游未连接"}, 503)
+            return self._reply({"ok": False, "error": busy_msg}, 409)
+        acc = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+        try:
+            self.wfile.write((
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {acc}\r\n\r\n").encode())
+            self.wfile.flush()
+            self.close_connection = True
+            _ws_bridge(cdp, self.rfile, WSConn(self.connection))
+        finally:
+            cdp.end_borrow()
 
     def route(self, path, q):
         if path == "/status":
@@ -552,7 +797,18 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:  # noqa: BLE001
                     pass
             return {"ok": cdp.state == "up", "state": cdp.state, "error": cdp.err,
-                    "current": cdp.target, "pages": pages}
+                    "current": cdp.target, "pages": pages, "borrowed": cdp.borrowed}
+        if path == "/json/version":
+            v = cdp.version_info or {}
+            host = self.headers.get("Host") or f"{HTTP_HOST}:{HTTP_PORT}"
+            return {
+                "Browser": v.get("product", "edge-cdp-daemon"),
+                "Protocol-Version": v.get("protocolVersion", "1.3"),
+                "User-Agent": v.get("userAgent", ""),
+                "V8-Version": v.get("jsVersion", ""),
+                "WebKit-Version": "",
+                "webSocketDebuggerUrl": f"ws://{host}/devtools/browser/edge-cdp-daemon",
+            }
         if path == "/targets":
             return {"ok": True, "targets": [
                 {"id": t["targetId"], "title": t.get("title"), "url": t.get("url")}

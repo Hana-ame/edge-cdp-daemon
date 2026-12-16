@@ -3,6 +3,8 @@
  * edge-cdp-daemon (Node 版, 零依赖, 单文件)
  *
  * 复用一条已授权的 Edge / Chrome 调试 WebSocket，通过本地 HTTP 提供命令接口，
+ * 并在同一端口提供 WebSocket 转发端点（Upgrade），让 Playwright / Puppeteer 等
+ * 标准 CDP 客户端也能直接复用这条连接，
  * 避免每次自动化都新建连接（新版浏览器对默认 profile 的每条调试连接都要人工确认）。
  *
  * 前置: edge://inspect -> Remote debugging -> 勾选 "Allow remote debugging for this browser instance"
@@ -15,6 +17,11 @@
  *   curl "http://127.0.0.1:9412/status"
  *   curl "http://127.0.0.1:9412/open?url=https://example.com&shot=a.png"
  *   curl --get --data-urlencode "expr=document.title" "http://127.0.0.1:9412/js"
+ *
+ * WebSocket 转发（标准 CDP 客户端直连，独占模式：同一时刻只允许一个 WS 客户端，
+ * 期间除 /status、/quit 外的 HTTP 命令接口返回 409；客户端断开不会断上游连接）:
+ *   ws://127.0.0.1:9412/                     # 任意路径均可
+ *   curl "http://127.0.0.1:9412/json/version"   # 返回 webSocketDebuggerUrl，供 connectOverCDP 发现
  *
  * 环境变量（命令行 flag 优先级高于环境变量）:
  *   CDP_DAEMON_HOST         监听地址, 默认 127.0.0.1 (--host)
@@ -40,6 +47,11 @@ const DEFAULT_PORT_FILE = path.join(
   process.env.LOCALAPPDATA || os.homedir(),
   "Microsoft", "Edge", "User Data", "DevToolsActivePort",
 );
+
+// 守护进程内部 CDP 请求 id 从这里开始编号，与 WebSocket 客户端自己的 1,2,3... 错开，
+// 超时后迟到的响应不会和客户端自己的 id 撞号。
+const CDP_ID_BASE = 1_000_000_000;
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 const envBool = (name) => ["1", "true", "yes", "on"].includes((process.env[name] || "").trim().toLowerCase());
 
@@ -219,6 +231,14 @@ const SHOT_DIR = cfg.shotDir;
 
 class BadRequestError extends Error {}
 
+/** WebSocket 客户端正在独占这条上游连接：HTTP 命令接口暂时不可用（返回 409） */
+class CdpBusyError extends Error {
+  constructor(message) {
+    super(message || "busy: WebSocket 客户端正在独占这条连接（断开 WS 后恢复 HTTP）");
+    this.name = "CdpBusyError";
+  }
+}
+
 /** CDP 协议层错误（JSON-RPC error 响应）：WebSocket 本身仍然健康，不应触发 drop/重连 */
 class CdpProtocolError extends Error {
   constructor(method, error) {
@@ -373,10 +393,133 @@ class WS {
   }
 }
 
+/** 下游 WS 客户端连接（服务端方向）：发 unmasked 帧，收 masked 帧，处理 ping/pong/close。 */
+class WsServerConn {
+  constructor(sock, initialBuf = Buffer.alloc(0)) {
+    this.sock = sock;
+    this.buf = initialBuf;
+    this.waiters = [];
+    this.parts = [];
+    this.closed = false;
+    sock.on("data", (d) => {
+      this.buf = Buffer.concat([this.buf, d]);
+      this._wake();
+    });
+    const done = () => {
+      if (this.closed) return;
+      this.closed = true;
+      this._wake();
+      try { sock.destroy(); } catch { /* ignore */ }
+    };
+    sock.on("close", done);
+    sock.on("end", done);
+    sock.on("error", done);
+  }
+
+  _wake() {
+    const ws = this.waiters;
+    this.waiters = [];
+    ws.forEach((w) => w());
+  }
+
+  sendFrame(opcode, payload = Buffer.alloc(0)) {
+    if (this.closed) return;
+    const n = payload.length;
+    let head;
+    if (n < 126) {
+      head = Buffer.from([0x80 | opcode, n]);
+    } else if (n < 65536) {
+      head = Buffer.alloc(4);
+      head[0] = 0x80 | opcode; head[1] = 126; head.writeUInt16BE(n, 2);
+    } else {
+      head = Buffer.alloc(10);
+      head[0] = 0x80 | opcode; head[1] = 127; head.writeBigUInt64BE(BigInt(n), 2);
+    }
+    try { this.sock.write(Buffer.concat([head, payload])); } catch { /* ignore */ }
+  }
+
+  sendText(text) {
+    this.sendFrame(0x1, Buffer.from(text, "utf8"));
+  }
+
+  close(code = 1000) {
+    if (this.closed) return;
+    const p = Buffer.alloc(2);
+    p.writeUInt16BE(code, 0);
+    this.sendFrame(0x8, p);
+    this.closed = true;
+    this._wake();
+    try { this.sock.end(); } catch { /* ignore */ }
+    const t = setTimeout(() => { try { this.sock.destroy(); } catch { /* ignore */ } }, 200);
+    t.unref?.();
+  }
+
+  async readN(n) {
+    while (this.buf.length < n) {
+      if (this.closed) throw new Error("连接已关闭");
+      await new Promise((r) => this.waiters.push(r));
+    }
+    const out = this.buf.subarray(0, n);
+    this.buf = this.buf.subarray(n);
+    return out;
+  }
+
+  async recvText() {
+    for (;;) {
+      const h = await this.readN(2);
+      const fin = (h[0] & 0x80) !== 0;
+      const op = h[0] & 0x0f;
+      const masked = (h[1] & 0x80) !== 0;
+      let len = h[1] & 0x7f;
+      if (len === 126) len = (await this.readN(2)).readUInt16BE(0);
+      else if (len === 127) len = Number((await this.readN(8)).readBigUInt64BE(0));
+      const mask = masked ? await this.readN(4) : null;
+      let payload = await this.readN(len);
+      if (mask) {
+        payload = Buffer.from(payload); // readN 返回的是视图，先拷贝再解码 mask
+        for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4];
+      }
+      if (op === 0x8) {
+        this.close(1000);
+        throw new Error("客户端关闭");
+      }
+      if (op === 0x9) { this.sendFrame(0xa, payload); continue; } // ping → pong
+      if (op === 0xa) continue; // pong 忽略
+      if (op === 0x0 || op === 0x1 || op === 0x2) this.parts.push(payload);
+      if (fin) {
+        const all = Buffer.concat(this.parts);
+        this.parts = [];
+        return all.toString("utf8");
+      }
+    }
+  }
+}
+
+/** 在升级前的原始 socket 上回一个普通 HTTP 错误响应（握手阶段还没有 HTTP 响应对象）。 */
+function rawHttpError(socket, code, message) {
+  const reason = ({ 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
+    404: "Not Found", 409: "Conflict", 503: "Service Unavailable" })[code] || "Error";
+  const body = Buffer.from(JSON.stringify({ ok: false, error: message }), "utf8");
+  const extra = code === 401 ? "WWW-Authenticate: Bearer\r\n" : "";
+  try {
+    socket.write(
+      `HTTP/1.1 ${code} ${reason}\r\n` +
+      "Content-Type: application/json; charset=utf-8\r\n" +
+      `Content-Length: ${body.length}\r\n` +
+      extra +
+      "Connection: close\r\n\r\n",
+    );
+    socket.write(body);
+  } catch { /* ignore */ }
+  try { socket.end(); } catch { /* ignore */ }
+  const t = setTimeout(() => { try { socket.destroy(); } catch { /* ignore */ } }, 200);
+  t.unref?.();
+}
+
 class CDP {
   constructor() {
     this.ws = null;
-    this.id = 0;
+    this.id = CDP_ID_BASE;
     this.session = null;
     this.target = null;
     this.state = "connecting";
@@ -385,6 +528,10 @@ class CDP {
     // 读循环按 id 派发响应，因此单条命令（例如卡住的 awaitPromise）超时不会堵死后续请求。
     this.pending = new Map();
     this.useChain = Promise.resolve();
+    this.borrowClient = null;   // 正在独占上游连接的 WS 客户端（WsServerConn）
+    this.borrowPending = false; // WS 借用建立中：拒绝新的 HTTP 命令
+    this.clientIds = new Set(); // 当前 WS 客户端已发出的请求 id
+    this.versionInfo = {};      // Browser.getVersion 的结果，/json/version 用
     this._connectLoop();
   }
 
@@ -402,9 +549,19 @@ class CDP {
         const raw = await ws.recvText();
         let msg;
         try { msg = JSON.parse(raw); } catch { continue; }
-        if (msg.id == null) continue; // CDP event，忽略
+        if (msg.id == null) { // CDP 事件：WS 客户端独占期间原样转发
+          if (this.borrowClient) this.borrowClient.sendText(raw);
+          continue;
+        }
         const p = this.pending.get(msg.id);
-        if (!p) continue; // 已超时的命令，迟到的响应直接丢弃
+        if (!p) {
+          // 不是守护进程自己的命令 → 属于 WS 客户端就转发（迟到的守护进程响应直接丢弃）
+          if (this.borrowClient && this.clientIds.has(msg.id)) {
+            this.clientIds.delete(msg.id);
+            this.borrowClient.sendText(raw);
+          }
+          continue;
+        }
         this.pending.delete(msg.id);
         if (p.timer) clearTimeout(p.timer);
         if (msg.error) {
@@ -436,6 +593,7 @@ class CDP {
         this._readLoop(ws);
         const v = await this.send("Browser.getVersion", {}, null, COMMAND_TIMEOUT);
         if (this.ws !== ws) continue;
+        this.versionInfo = v || {};
         this.state = "up";
         console.log(`[daemon] connected: ${v.product} @ port ${lines[0]}`);
       } catch (e) {
@@ -455,15 +613,47 @@ class CDP {
     if (ws) { try { ws.close(); } catch { /* ignore */ } }
     this.state = "down"; this.err = why;
     this._rejectAllPending(new Error(`连接已断开: ${why}`));
+    if (this.borrowClient) {
+      const c = this.borrowClient;
+      this.borrowClient = null;
+      this.clientIds.clear();
+      this.session = null;
+      this.target = null;
+      try { c.close(1011); } catch { /* ignore */ }
+    }
     console.log(`[daemon] dropped: ${why}`);
+  }
+
+  /** 借用前先 detach 守护进程自己维护的 session，避免下游客户端收到我们的 session 事件。 */
+  async detachOwnSession() {
+    const sid = this.session;
+    this.session = null;
+    this.target = null;
+    if (!sid) return;
+    try {
+      await this.send("Target.detachFromTarget", { sessionId: sid }, null, 5000, true);
+    } catch { /* ignore */ }
+  }
+
+  /** WS 客户端断开：只结束借用并清掉可能被客户端改过的状态，绝不关闭上游连接。 */
+  endBorrow(conn) {
+    if (this.borrowClient !== conn) return;
+    this.borrowClient = null;
+    this.clientIds.clear();
+    this.session = null;
+    this.target = null;
   }
 
   /**
    * 并发发送：按 id 匹配响应，每条命令有独立超时。
    * 超时只拒绝当前 Promise 并从 pending 中移除，不关闭 WebSocket（关闭会触发重新授权）。
    */
-  send(method, params = {}, session = null, timeoutMs = COMMAND_TIMEOUT) {
+  send(method, params = {}, session = null, timeoutMs = COMMAND_TIMEOUT, force = false) {
     return new Promise((resolve, reject) => {
+      if (!force && (this.borrowClient || this.borrowPending)) {
+        reject(new CdpBusyError());
+        return;
+      }
       const ws = this.ws;
       if (!ws) {
         reject(new Error("尚未连接到浏览器（等待人工确认）"));
@@ -630,6 +820,26 @@ function checkAccess(req, reply) {
   return true;
 }
 
+/** 升级（WS 握手）请求的访问检查：返回 null 表示通过，否则 { code, error }。 */
+function checkUpgradeAccess(req, q) {
+  if (ALLOW_LIST) {
+    const rawIp = req.socket.remoteAddress || "";
+    const ip = rawIp.startsWith("::ffff:") ? rawIp.slice(7) : rawIp;
+    const family = net.isIPv6(ip) ? "ipv6" : (net.isIPv4(ip) ? "ipv4" : null);
+    if (!family || !ALLOW_LIST.check(ip, family)) return { code: 403, error: "forbidden" };
+  }
+  if (AUTH_TOKEN) {
+    const auth = String(req.headers.authorization || "");
+    let tok = auth.slice(0, 7).toLowerCase() === "bearer "
+      ? auth.slice(7).trim()
+      : String(req.headers["x-cdp-token"] || "").trim();
+    // 浏览器端 WebSocket 不能自定义 header，允许 ?token= 传令牌
+    if (!tok && q && q.token) tok = String(q.token);
+    if (!timingSafeEqualStr(tok, AUTH_TOKEN)) return { code: 401, error: "unauthorized" };
+  }
+  return null;
+}
+
 function readBody(req, limit = 2 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0;
@@ -692,6 +902,19 @@ const server = http.createServer({ maxHeaderSize: 128 * 1024 }, async (req, res)
       return reply({
         ok: cdp.state === "up", state: cdp.state, error: cdp.err,
         current: cdp.target, pages, pending: cdp.pending.size,
+        borrowed: !!(cdp.borrowClient || cdp.borrowPending),
+      });
+    }
+    if (p === "/json/version") {
+      const v = cdp.versionInfo || {};
+      const host = req.headers.host || `${HTTP_HOST}:${HTTP_PORT}`;
+      return reply({
+        Browser: v.product || "edge-cdp-daemon",
+        "Protocol-Version": v.protocolVersion || "1.3",
+        "User-Agent": v.userAgent || "",
+        "V8-Version": v.jsVersion || "",
+        "WebKit-Version": "",
+        webSocketDebuggerUrl: `ws://${host}/devtools/browser/edge-cdp-daemon`,
       });
     }
     if (p === "/targets") {
@@ -797,6 +1020,9 @@ const server = http.createServer({ maxHeaderSize: 128 * 1024 }, async (req, res)
     }
     return reply({ ok: false, error: "unknown path" }, 404);
   } catch (e) {
+    if (e instanceof CdpBusyError) {
+      return reply({ ok: false, error: e.message }, 409);
+    }
     if (e instanceof BadRequestError) {
       return reply({ ok: false, error: e.message }, 400);
     }
@@ -804,6 +1030,78 @@ const server = http.createServer({ maxHeaderSize: 128 * 1024 }, async (req, res)
       return reply({ ok: false, state: cdp.state, timeout: true, error: e.message }, 504);
     }
     return reply({ ok: false, state: cdp.state, error: `${e.name}: ${e.message}` }, 500);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// WebSocket 转发端点（与 HTTP 同端口）：HTTP Upgrade → 把这条已授权的上游 WS
+// 独占借给一个标准 CDP 客户端（Playwright connectOverCDP / Puppeteer / 任意 ws 客户端）。
+// 客户端断开只结束借用（上游连接保持不变，不触发新的 Edge 确认），期间 HTTP 命令 409。
+// ---------------------------------------------------------------------------
+const wsAccept = (key) => crypto.createHash("sha1").update(key + WS_GUID).digest("base64");
+
+server.on("upgrade", async (req, socket, head) => {
+  // 升级前的裸 socket 还没有任何 error 监听：握手被拒/客户端提前 RST 时别让整个进程崩掉
+  socket.on("error", () => { /* ignore */ });
+  try {
+    const u = new URL(req.url || "/", "http://127.0.0.1");
+    const q = Object.fromEntries(u.searchParams);
+    const deny = checkUpgradeAccess(req, q);
+    if (deny) return rawHttpError(socket, deny.code, deny.error);
+    const key = String(req.headers["sec-websocket-key"] || "").trim();
+    if (!key) return rawHttpError(socket, 400, "missing Sec-WebSocket-Key");
+    const busyMsg = "busy: 已有 WebSocket 客户端在独占这条连接（断开后自动恢复）";
+    if (cdp.borrowClient || cdp.borrowPending) return rawHttpError(socket, 409, busyMsg);
+    const waitSec = Number(q.wait ?? 240);
+    if (!(await waitReady(Number.isFinite(waitSec) ? waitSec * 1000 : 240000))) {
+      return rawHttpError(socket, 503, `等待浏览器确认超时：${cdp.err}`);
+    }
+    if (cdp.borrowClient || cdp.borrowPending) return rawHttpError(socket, 409, busyMsg);
+    if (!cdp.ws) return rawHttpError(socket, 503, "上游未连接");
+    cdp.borrowPending = true;
+    try {
+      // 等在途 HTTP 命令收尾：借用期间 pending 必须为空，避免守护进程与客户端的 id 串号
+      const end = Date.now() + 3000;
+      while (cdp.pending.size > 0 && Date.now() < end) await sleep(50);
+      if (cdp.pending.size > 0 || cdp.borrowClient) {
+        return rawHttpError(socket, 409, "busy: 还有 HTTP 命令在途，请稍后重试");
+      }
+      await cdp.detachOwnSession();
+      if (!cdp.ws) return rawHttpError(socket, 503, "上游未连接");
+      try {
+        socket.write(
+          "HTTP/1.1 101 Switching Protocols\r\n" +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n" +
+          `Sec-WebSocket-Accept: ${wsAccept(key)}\r\n\r\n`,
+        );
+      } catch { return undefined; }
+      const conn = new WsServerConn(socket, head || Buffer.alloc(0));
+      cdp.clientIds = new Set();
+      cdp.borrowClient = conn;
+      // 下游客户端 → 上游：原样转发；记下客户端自己的请求 id，供读循环把响应回填给它
+      (async () => {
+        try {
+          for (;;) {
+            const text = await conn.recvText();
+            try {
+              const m = JSON.parse(text);
+              if (m && m.id != null) cdp.clientIds.add(m.id);
+            } catch { /* 非 JSON 原样转发 */ }
+            const up = cdp.ws;
+            if (!up) break;
+            up.sendText(text);
+          }
+        } catch { /* 客户端断开 / 上游异常 */ }
+        cdp.endBorrow(conn);
+      })();
+      return undefined;
+    } finally {
+      cdp.borrowPending = false;
+    }
+  } catch (e) {
+    try { rawHttpError(socket, 500, `${e.name}: ${e.message}`); } catch { /* ignore */ }
+    return undefined;
   }
 });
 

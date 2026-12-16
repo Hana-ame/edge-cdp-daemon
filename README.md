@@ -1,6 +1,6 @@
 # edge-cdp-daemon
 
-复用**一条**已授权的 Edge / Chrome 调试 WebSocket，并通过本地 HTTP 暴露命令接口的常驻守护进程。
+复用**一条**已授权的 Edge / Chrome 调试 WebSocket，并通过本地 HTTP 暴露命令接口的常驻守护进程。同一端口还提供 **WebSocket 转发端点**（`ws://127.0.0.1:9411/`），可以直接把这条连接借给 Playwright / Puppeteer 等标准 CDP 客户端。
 Python 与 Node 两份**零依赖单文件**实现，行为一致。
 
 ```
@@ -86,10 +86,41 @@ curl -H "Authorization: Bearer your-secret" "http://<HOST_IP>:9411/status"
 | `GET /targets?all=1` | 列出所有 target（含非 page，附 type / attached） |
 | `GET|POST /cdp` | **万能透传（无白名单）**：任意 CDP 方法原样转发。`POST /cdp` body `{"method":"Input.dispatchMouseEvent","params":{...},"sessionId":"<sid>"\|"target":"<id>","timeoutMs":30000}`（`timeoutMs` 毫秒，`timeout` 秒）；或 `GET /cdp?method=...&params=<json>&sessionId=<sid>&target=<id>&timeoutMs=...`。走同一条已授权 WebSocket，不触发新的 Edge 确认弹窗 |
 | `GET /quit` | 退出守护进程 |
+| `GET /json/version` | 守护进程自己提供的标准发现端点（浏览器不提供）：返回 `webSocketDebuggerUrl` 指向本端口的 WS 转发端点，供 `connectOverCDP` / `puppeteer.connect({browserURL})` 发现 |
 
 > `/cdp` 说明：除 `method` 必填外不做任何方法白名单校验，`Input.* / Target.* / Page.* / Network.* / DOM.* / Browser.* / Emulation.* / Storage.* / Fetch.*` 等全部可用；未给 `sessionId` 时命令发到浏览器级上下文。给 `target`（页面 targetId）会先 `Target.attachToTarget {flatten:true}` 拿 session 再发；`sessionId` 复用 `/use`、`/session` 返回的。成功返回 `{"ok":true,"result":<CDP 原始 result>}`，CDP 返回协议错误时 `{"ok":false,"cdpError":{"code":..,"message":..}}`。默认超时 30 秒或 `CDP_COMMAND_TIMEOUT`（取大者），可在 body 里覆盖（上限 600 秒）。因为有它，往页面里注入**受信任**输入（`Input.dispatchMouseEvent` / `Input.insertText` / `Input.dispatchKeyEvent`）不再需要另开 WebSocket（另开必弹确认框）。
 
 除 `/status` 外，其余接口在连接未就绪时最多等待 `?wait=<秒>`（默认 240）让浏览器完成确认，超时返回 503。
+
+## WebSocket 转发（标准 CDP 客户端直连）
+
+同一端口通过 HTTP Upgrade 暴露一个 WebSocket 端点，把这条已授权连接**独占**借给一个标准 CDP 客户端（Playwright `connectOverCDP`、Puppeteer `connect`、任意 ws 客户端）：
+
+```
+ws://127.0.0.1:9411/                               # Python 默认端口；任意路径均可
+ws://127.0.0.1:9412/                               # Node 默认端口
+ws://127.0.0.1:9411/devtools/browser/edge-cdp-daemon
+```
+
+`GET /json/version` 返回标准发现 JSON（含 `webSocketDebuggerUrl`），所以也可以直接传 HTTP 地址：
+
+```js
+// Playwright：http 地址会自动请求 /json/version 拿 webSocketDebuggerUrl
+const browser = await chromium.connectOverCDP("http://127.0.0.1:9411");
+
+// Puppeteer
+const browser = await puppeteer.connect({ browserURL: "http://127.0.0.1:9411" });
+```
+
+行为约定：
+
+- **独占借用**：同一时刻只允许一个 WS 客户端，第二个握手直接返回 `409`。借用期间除 `/status`、`/quit` 外的 HTTP 命令接口返回 `409`，`/status` 里 `borrowed: true`、`/json/version` 仍可用。
+- **客户端断开不断上游**：WS 客户端断开只结束借用并清掉守护进程的 session/target 状态（下游可能改过它们），上游连接保持不动，不触发新的 Edge 确认；之后 HTTP 命令照常可用（会自动重新 attach）。
+- **借出前先 detach 守护进程自己的 session**，避免下游客户端收到我们的 session 事件。
+- **上游断开**（浏览器关闭）：WS 客户端收到 close 帧（1011），守护进程按原逻辑重连。
+- **握手前等待确认**：上游未就绪时与 HTTP 一致等待人工确认，最多 `?wait=<秒>`（默认 240），超时返回 `503`；不想等可传 `?wait=0`。
+- **鉴权**：沿用同端口 token / IP 白名单规则；WS 握手支持 `Authorization: Bearer`、`X-CDP-Token` 头，或 `?token=<令牌>`（浏览器端 WebSocket 不能自定义 header 时用），例如 `ws://127.0.0.1:9411/?token=your-secret`。
+- **原样透传**：双向转发 JSON-RPC 文本消息、不改写 id（守护进程内部命令 id 从 `1000000000` 起编号，与客户端从 1 开始的 id 错开，迟到的内部响应不会串号）；支持 ping/pong、close 和分片帧。
 
 命令行参数与环境变量（CLI 参数优先级高于环境变量）：
 
@@ -109,7 +140,7 @@ curl -H "Authorization: Bearer your-secret" "http://<HOST_IP>:9411/status"
 
 ## 协议细节（踩过的坑）
 
-- **不用 HTTP 发现端点**：该模式下 `/json/version`、`/json/list` 全部返回 `404`，只能读 `DevToolsActivePort` 拼 `ws://127.0.0.1:<port><path>`。
+- **浏览器不提供 HTTP 发现端点**：该模式下浏览器调试端口上的 `/json/version`、`/json/list` 全部返回 `404`，只能读 `DevToolsActivePort` 拼 `ws://127.0.0.1:<port><path>`（守护进程自己的端口提供了 `/json/version` 供客户端发现，见上文 WebSocket 转发一节）。
 - **握手不能带 `Origin` 头**：带上会被直接 `403 Rejected an incoming WebSocket connection… use --remote-allow-origins`；不带才返回 `101`。
 - **握手可能耗时十几秒**：浏览器正在等人点确认。
 - **帧格式**：客户端 → 服务端必须 mask；文本帧 opcode `0x1`；长度 `<126`、`<65536`（`126` + 2 字节）、更大（`127` + 8 字节）；分片帧按 `fin` 位拼接；ping/pong 直接忽略。
@@ -133,6 +164,10 @@ CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort python python/cdp_daemon.py 
 CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort node node/cdp-daemon.mjs --port 9482 &
 
 curl "http://127.0.0.1:9481/status"; curl "http://127.0.0.1:9482/status"
+
+# WebSocket 转发端点冒烟（握手 / 透传 / 事件 / 大帧 / 独占 409 / 断开恢复；带 token 时追加 token 参数）
+python tests/ws_smoke.py 9481
+python tests/ws_smoke.py 9482
 ```
 
 ## 安全
@@ -141,6 +176,7 @@ curl "http://127.0.0.1:9481/status"; curl "http://127.0.0.1:9482/status"
 
 - 默认只监听 `127.0.0.1`。
 - 若因 WSL2 / Docker / 局域网需要通过 `--public` 或 `--host 0.0.0.0` 对外监听，必须配置 `--token`（或 `CDP_DAEMON_TOKEN`），并建议叠加 `--allow-ips` 限定网段；此时 `/shot` 也会自动限制在工作目录（或 `--shot-dir`）内。
+- WebSocket 转发端点与 HTTP 同端口、同鉴权规则，能力等价于整条调试连接（任意 CDP 方法），对外监听时同样受上面的 token / IP 白名单保护。
 - 不用的时侯 `GET /quit` 掉；浏览器关掉后连接即失效。
 - 浏览器重启、或这个进程被杀，重连会再触发**一次**确认 —— 这是浏览器的设计，绕不过。
 

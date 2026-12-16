@@ -104,6 +104,8 @@ def handle(msg):
         if e == "__slow__":
             time.sleep(3)  # 测试用：超时后才响应，验证迟到响应会被按 id 丢弃
             return {"result": {"type": "number", "value": 99}}
+        if e == "__big__":  # 测试用：返回 >64KB 的字符串，验证大帧（127 长度）双向转发
+            return {"result": {"type": "string", "value": "x" * 70000}}
         if e == "__close__":  # 测试用：关掉本 session 绑定的标签
             tid = STATE["sessions"].get(sid)
             STATE["targets"] = [t for t in STATE["targets"] if t["targetId"] != tid]
@@ -145,6 +147,14 @@ def serve(sock):
             if op not in (0x1, 0x2):
                 continue
             msg = json.loads(data)
+            if (msg.get("method") == "Runtime.evaluate"
+                    and (msg.get("params") or {}).get("expression") == "__event__"):
+                # 测试用：先推一条事件（无 id），再回正常响应，验证事件转发与顺序
+                send_text(sock, json.dumps({
+                    "method": "Runtime.consoleAPICalled",
+                    "params": {"type": "log", "args": []},
+                    "sessionId": msg.get("sessionId"),
+                }))
             try:
                 out = {"id": msg["id"], "result": handle(msg)}
             except MockHang:
