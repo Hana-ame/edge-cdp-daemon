@@ -277,7 +277,7 @@ jobs:
         run: gh release upload "${{ github.event.release.tag_name }}" "dist/edge-cdp-daemon-node22-pkg-win64.exe" --clobber
 
   cpp:
-    name: C++ (MinGW-w64 static)
+    name: C++ (MSVC static /MT)
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -288,14 +288,15 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build C++ exe with MinGW-w64
+      - name: Build C++ exe with MSVC
         shell: pwsh
         run: |
+          cmake -S cpp -B build-cpp -G "Visual Studio 17 2022" -A x64
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+          cmake --build build-cpp --config Release
+          if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }
           New-Item -ItemType Directory -Force dist | Out-Null
-          $gpp = (Get-Command g++ -ErrorAction SilentlyContinue).Source
-          if (-not $gpp) { $gpp = "C:\mingw64\bin\g++.exe" }
-          & $gpp -std=c++17 -O2 -s -static -static-libgcc -static-libstdc++ -pthread -o "dist/edge-cdp-daemon-cpp-win64.exe" cpp/cdp_daemon.cpp -lws2_32
-          if ($LASTEXITCODE -ne 0) { throw "g++ build failed" }
+          Copy-Item build-cpp/Release/edge-cdp-daemon-cpp.exe dist/edge-cdp-daemon-cpp-win64.exe -Force
 
       - name: Report size
         shell: pwsh
@@ -303,7 +304,7 @@ jobs:
           $exe = Get-Item "dist/edge-cdp-daemon-cpp-win64.exe"
           $mb = [math]::Round($exe.Length / 1MB, 2)
           Write-Output "edge-cdp-daemon-cpp-win64.exe = $mb MB ($($exe.Length) bytes)"
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- C++ (MinGW-w64 static): $mb MB ($($exe.Length) bytes)"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- C++ (MSVC /MT): $mb MB ($($exe.Length) bytes)"
 
       - name: Smoke test compiled exe against mock CDP
         shell: bash
@@ -354,4 +355,3 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "${{ github.event.release.tag_name }}" "dist/edge-cdp-daemon-cpp-win64.exe" --clobber
-

@@ -12,6 +12,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 using sock_t = SOCKET;
+using ssize_t = SSIZE_T;
 #define INVALID_SOCK INVALID_SOCKET
 #define SOCK_CLOSE ::closesocket
 #define SOCK_ERRNO WSAGetLastError()
@@ -151,7 +152,7 @@ static bool socket_write_all(sock_t s, const std::string& data) {
     return socket_write_all(s, data.data(), data.size());
 }
 
-static long long socket_recv_some(sock_t s, char* buf, size_t n) {
+static ssize_t socket_recv_some(sock_t s, char* buf, size_t n) {
     for (;;) {
 #ifdef _WIN32
         int k = ::recv(s, buf, (int)std::min<size_t>(n, 1 << 20), 0);
@@ -784,7 +785,7 @@ static bool recv_until_delim(sock_t s, std::string& buf, const std::string& deli
             if (w <= 0) return false;
         }
         char tmp[65536];
-        long long n = socket_recv_some(s, tmp, sizeof(tmp));
+        ssize_t n = socket_recv_some(s, tmp, sizeof(tmp));
         if (n <= 0) return false;
         buf.append(tmp, (size_t)n);
     }
@@ -860,7 +861,7 @@ static bool read_http_request(sock_t s, std::string& buf, HttpRequest& req) {
     if (cl > 64u * 1024 * 1024) return false;
     while (buf.size() < cl) {
         char tmp[65536];
-        long long n = socket_recv_some(s, tmp, sizeof(tmp));
+        ssize_t n = socket_recv_some(s, tmp, sizeof(tmp));
         if (n <= 0) return false;
         buf.append(tmp, (size_t)n);
     }
@@ -905,7 +906,7 @@ static bool read_http_response(sock_t s, std::string& buf, bool head_request, Ht
             }
             while (buf.size() < chunk + 2) {
                 char tmp[65536];
-                long long n = socket_recv_some(s, tmp, sizeof(tmp));
+                ssize_t n = socket_recv_some(s, tmp, sizeof(tmp));
                 if (n <= 0) return false;
                 buf.append(tmp, (size_t)n);
             }
@@ -922,7 +923,7 @@ static bool read_http_response(sock_t s, std::string& buf, bool head_request, Ht
         try { cl = (size_t)std::stoull(trim(clh->value)); } catch (...) { cl = 0; }
         while (buf.size() < cl) {
             char tmp[65536];
-            long long n = socket_recv_some(s, tmp, sizeof(tmp));
+            ssize_t n = socket_recv_some(s, tmp, sizeof(tmp));
             if (n <= 0) break;
             buf.append(tmp, (size_t)n);
         }
@@ -936,7 +937,7 @@ static bool read_http_response(sock_t s, std::string& buf, bool head_request, Ht
     buf.clear();
     char tmp[65536];
     for (;;) {
-        long long n = socket_recv_some(s, tmp, sizeof(tmp));
+        ssize_t n = socket_recv_some(s, tmp, sizeof(tmp));
         if (n <= 0) break;
         body.append(tmp, (size_t)n);
     }
@@ -1085,7 +1086,7 @@ public:
                 }
             }
             char tmp[65536];
-            long long n = socket_recv_some(s_, tmp, sizeof(tmp));
+            ssize_t n = socket_recv_some(s_, tmp, sizeof(tmp));
             if (n <= 0) throw std::runtime_error("upstream connection closed");
             buf_.append(tmp, (size_t)n);
         }
@@ -1637,7 +1638,7 @@ static void handle_ws(sock_t client, const HttpRequest& req, std::string& leftov
             break;
         }
         char tmp[65536];
-        long long n = socket_recv_some(client, tmp, sizeof(tmp));
+        ssize_t n = socket_recv_some(client, tmp, sizeof(tmp));
         if (n <= 0) break;
         buf.append(tmp, (size_t)n);
     }
@@ -1811,6 +1812,5 @@ int main(int argc, char** argv) {
     }
     return 0;
 }
-
 
 
