@@ -54,7 +54,12 @@ jobs:
           mkdir -p tests/tmp
           printf '9987\n/devtools/browser/mock-uuid\n' > tests/tmp/DevToolsActivePort
           python tests/mock_cdp.py 9987 > mock.log 2>&1 &
-          sleep 1
+          mock_ready=0
+          for _ in $(seq 1 100); do
+            if curl -fsS http://127.0.0.1:9987/json/version >/dev/null 2>&1; then mock_ready=1; break; fi
+            sleep 0.1
+          done
+          if [ "$mock_ready" != 1 ]; then echo "mock did not start"; cat mock.log || true; exit 1; fi
           CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort "./dist/edge-cdp-daemon-py${{ matrix.python-version }}-win64.exe" --port 9485 > exe.log 2>&1 &
           ready=0
           for _ in $(seq 1 150); do
@@ -144,7 +149,12 @@ jobs:
           mkdir -p tests/tmp
           printf '9987\n/devtools/browser/mock-uuid\n' > tests/tmp/DevToolsActivePort
           python tests/mock_cdp.py 9987 > mock.log 2>&1 &
-          sleep 1
+          mock_ready=0
+          for _ in $(seq 1 100); do
+            if curl -fsS http://127.0.0.1:9987/json/version >/dev/null 2>&1; then mock_ready=1; break; fi
+            sleep 0.1
+          done
+          if [ "$mock_ready" != 1 ]; then echo "mock did not start"; cat mock.log || true; exit 1; fi
           CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort "./dist/edge-cdp-daemon-node${{ matrix.node-version }}-sea-win64.exe" --port 9485 > exe.log 2>&1 &
           ready=0
           for _ in $(seq 1 150); do
@@ -223,7 +233,12 @@ jobs:
           mkdir -p tests/tmp
           printf '9987\n/devtools/browser/mock-uuid\n' > tests/tmp/DevToolsActivePort
           python tests/mock_cdp.py 9987 > mock.log 2>&1 &
-          sleep 1
+          mock_ready=0
+          for _ in $(seq 1 100); do
+            if curl -fsS http://127.0.0.1:9987/json/version >/dev/null 2>&1; then mock_ready=1; break; fi
+            sleep 0.1
+          done
+          if [ "$mock_ready" != 1 ]; then echo "mock did not start"; cat mock.log || true; exit 1; fi
           CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort ./dist/edge-cdp-daemon-node22-pkg-win64.exe --port 9485 > exe.log 2>&1 &
           ready=0
           for _ in $(seq 1 150); do
