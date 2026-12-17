@@ -33,7 +33,7 @@
  *   CDP_DAEMON_LOG          仅元数据 JSONL 审计日志路径 (--log)
  *   CDP_DAEMON_NO_FOCUS     1/true 等价于 --no-focus
  *   CDP_DEVTOOLS_PORT_FILE  DevToolsActivePort 路径, 默认 Edge 稳定版默认目录
- *   CDP_CONNECT_TIMEOUT     握手等待人工确认的毫秒数, 默认 0 = 永久等待; >0 才限时
+ *   CDP_CONNECT_TIMEOUT     握手等待人工确认的秒数, 默认 0 = 永久等待; >0 才限时
  */
 import net from "node:net";
 import http from "node:http";
@@ -91,13 +91,16 @@ function envTruthy(raw) {
   return ["1", "true", "yes", "on"].includes(String(raw ?? "").trim().toLowerCase());
 }
 
-/** 握手等待确认超时（毫秒）。0 / 负数 / inf / forever / 留空 → 0 = 永久等待 */
+/** 握手等待确认超时（转为毫秒供 socket 使用）。0 / 负数 / inf / forever / 留空 → 0 = 永久等待 */
 function parseConnectTimeout(raw) {
   const s = String(raw ?? "").trim().toLowerCase();
   if (s === "" || s === "0" || s === "inf" || s === "infinity" || s === "forever" || s === "never" || s === "none") return 0;
   const n = Number(s);
-  if (!Number.isFinite(n)) return 0;
-  return n > 0 ? n : 0;
+  if (!Number.isFinite(n)) {
+    console.error(`[daemon] 无效的 CDP_CONNECT_TIMEOUT: ${raw}（秒数，0 或留空表示永久等待）`);
+    process.exit(2);
+  }
+  return n > 0 ? Math.max(1, Math.round(n * 1000)) : 0;
 }
 
 function loadConfig() {
@@ -133,6 +136,7 @@ const LISTEN_HOST = "127.0.0.1";
 const LISTEN_PORT = cfg.port;
 const AUTH_TOKEN = cfg.token;
 const AUDIT_LOG_PATH = cfg.logPath;
+let AUDIT_FD = null;
 const NO_FOCUS = cfg.noFocus;
 const CONNECT_TIMEOUT = cfg.connectTimeout;
 const MAX_WS_FRAME = 128 * 1024 * 1024;
@@ -148,10 +152,10 @@ function stripQuery(target) {
 }
 
 function audit(event, fields = {}) {
-  if (!AUDIT_LOG_PATH) return;
+  if (AUDIT_FD === null) return;
   const rec = { ts: new Date().toISOString(), event, ...fields };
   try {
-    fs.appendFileSync(AUDIT_LOG_PATH, JSON.stringify(rec) + "\n", "utf8");
+    fs.writeSync(AUDIT_FD, JSON.stringify(rec) + "\n");
   } catch { /* ignore */ }
 }
 
@@ -228,26 +232,90 @@ function securityReject(headers) {
   return null;
 }
 
+/** 增量缓冲读取器：避免大帧（最大 128MB）反复 Buffer.concat 造成 O(n²) 拷贝。 */
+class SocketReader {
+  constructor(sock, initialBuf = Buffer.alloc(0), onClose = null) {
+    this.sock = sock;
+    this.chunks = [];
+    this.size = 0;
+    this.waiters = [];
+    this.closed = false;
+    this.onClose = onClose;
+    if (initialBuf && initialBuf.length) {
+      this.chunks.push(initialBuf);
+      this.size = initialBuf.length;
+    }
+    sock.on("data", (d) => {
+      if (this.closed || !d || !d.length) return;
+      this.chunks.push(d);
+      this.size += d.length;
+      this._wake();
+    });
+    const done = () => {
+      if (this.closed) return;
+      this.closed = true;
+      this._wake();
+      if (this.onClose) this.onClose();
+    };
+    sock.on("close", done);
+    sock.on("end", done);
+    sock.on("error", done);
+  }
+
+  _wake() {
+    const ws = this.waiters;
+    this.waiters = [];
+    ws.forEach((w) => w());
+  }
+
+  markClosed() {
+    if (this.closed) return;
+    this.closed = true;
+    this._wake();
+  }
+
+  async readN(n) {
+    if (n === 0) return Buffer.alloc(0);
+    while (this.size < n) {
+      if (this.closed) throw new Error("连接已关闭");
+      await new Promise((r) => this.waiters.push(r));
+    }
+    const out = Buffer.allocUnsafe(n);
+    let off = 0;
+    while (off < n) {
+      const c = this.chunks[0];
+      const take = Math.min(c.length, n - off);
+      c.copy(out, off, 0, take);
+      off += take;
+      if (take === c.length) this.chunks.shift();
+      else this.chunks[0] = c.subarray(take);
+    }
+    this.size -= n;
+    return out;
+  }
+}
+
+function frameHeader(opcode, n, masked) {
+  if (n < 126) return Buffer.from([0x80 | opcode, (masked ? 0x80 : 0) | n]);
+  if (n < 65536) {
+    const head = Buffer.alloc(4);
+    head[0] = 0x80 | opcode;
+    head[1] = (masked ? 0x80 : 0) | 126;
+    head.writeUInt16BE(n, 2);
+    return head;
+  }
+  const head = Buffer.alloc(10);
+  head[0] = 0x80 | opcode;
+  head[1] = (masked ? 0x80 : 0) | 127;
+  head.writeBigUInt64BE(BigInt(n), 2);
+  return head;
+}
+
 class WS {
   constructor(sock, initialBuf = Buffer.alloc(0)) {
     this.sock = sock;
-    this.buf = initialBuf;
-    this.waiters = [];
     this.closed = false;
-    this.sock.on("data", (d) => {
-      this.buf = Buffer.concat([this.buf, d]);
-      const ws = this.waiters;
-      this.waiters = [];
-      ws.forEach((w) => w());
-    });
-    const done = () => {
-      this.closed = true;
-      const ws = this.waiters;
-      this.waiters = [];
-      ws.forEach((w) => w());
-    };
-    this.sock.on("close", done);
-    this.sock.on("error", done);
+    this.reader = new SocketReader(sock, initialBuf, () => { this.closed = true; });
   }
 
   /** 建立连接并完成 WebSocket 握手 */
@@ -270,90 +338,83 @@ class WS {
     });
     sock.setTimeout(0);
 
-    const key = crypto.randomBytes(16).toString("base64");
-    // 关键: 不带 Origin 头, 否则浏览器 403 拒绝
-    sock.write(
-      `GET ${urlPath} HTTP/1.1\r\n` +
-      `Host: ${host}:${port}\r\n` +
-      "Upgrade: websocket\r\n" +
-      "Connection: Upgrade\r\n" +
-      `Sec-WebSocket-Key: ${key}\r\n` +
-      "Sec-WebSocket-Version: 13\r\n\r\n",
-    );
+    try {
+      const key = crypto.randomBytes(16).toString("base64");
+      // 关键: 不带 Origin 头, 否则浏览器 403 拒绝
+      sock.write(
+        `GET ${urlPath} HTTP/1.1\r\n` +
+        `Host: ${host}:${port}\r\n` +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        `Sec-WebSocket-Key: ${key}\r\n` +
+        "Sec-WebSocket-Version: 13\r\n\r\n",
+      );
 
-    let acc = Buffer.alloc(0);
-    const rest2 = await new Promise((res, rej) => {
-      let settled = false;
-      const cleanup = () => {
-        if (timer) clearTimeout(timer);
-        sock.off("data", onData);
-        sock.off("error", onErr);
-        sock.off("close", onClose);
-      };
-      const done = (fn, val) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        fn(val);
-      };
-      const onData = (d) => {
-        acc = Buffer.concat([acc, d]);
-        const i = acc.indexOf("\r\n\r\n");
-        if (i >= 0) done(res, [acc.subarray(0, i).toString("utf8"), acc.subarray(i + 4)]);
-      };
-      const onErr = (e) => done(rej, e);
-      const onClose = () => done(rej, new Error("握手连接已关闭"));
-      const timer = timeout > 0
-        ? setTimeout(() => done(rej, new Error("handshake timeout")), timeout)
-        : null;
-      sock.on("data", onData);
-      sock.once("error", onErr);
-      sock.once("close", onClose);
-    });
-    const [head, leftover] = rest2;
-    if (!/ 101 /.test(head)) throw new Error("握手失败: " + head.slice(0, 300));
-    return new WS(sock, leftover);
+      let acc = Buffer.alloc(0);
+      const rest2 = await new Promise((res, rej) => {
+        let settled = false;
+        const cleanup = () => {
+          if (timer) clearTimeout(timer);
+          sock.off("data", onData);
+          sock.off("error", onErr);
+          sock.off("close", onClose);
+        };
+        const done = (fn, val) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          fn(val);
+        };
+        const onData = (d) => {
+          acc = Buffer.concat([acc, d]);
+          const i = acc.indexOf("\r\n\r\n");
+          if (i >= 0) done(res, [acc.subarray(0, i).toString("utf8"), acc.subarray(i + 4)]);
+        };
+        const onErr = (e) => done(rej, e);
+        const onClose = () => done(rej, new Error("握手连接已关闭"));
+        const timer = timeout > 0
+          ? setTimeout(() => done(rej, new Error("handshake timeout")), timeout)
+          : null;
+        sock.on("data", onData);
+        sock.once("error", onErr);
+        sock.once("close", onClose);
+      });
+      const [head, leftover] = rest2;
+      if (!/ 101 /.test(head)) throw new Error("握手失败: " + head.slice(0, 300));
+      const acceptLine = head.split("\r\n").find((l) => /^sec-websocket-accept:/i.test(l));
+      const expected = crypto.createHash("sha1").update(key + WS_GUID).digest("base64");
+      if (!acceptLine || acceptLine.slice(acceptLine.indexOf(":") + 1).trim().toLowerCase() !== expected.toLowerCase()) {
+        throw new Error("握手失败: bad Sec-WebSocket-Accept");
+      }
+      return new WS(sock, leftover);
+    } catch (e) {
+      try { sock.destroy(); } catch { /* ignore */ }
+      throw e;
+    }
   }
 
-  _frame(opcode, payload = Buffer.alloc(0), masked = false) {
+  _writeFrame(opcode, payload = Buffer.alloc(0)) {
+    if (this.closed) throw new Error("连接已关闭");
     const n = payload.length;
-    let head;
-    if (n < 126) {
-      head = Buffer.from([0x80 | opcode, (masked ? 0x80 : 0) | n]);
-    } else if (n < 65536) {
-      head = Buffer.alloc(4);
-      head[0] = 0x80 | opcode;
-      head[1] = (masked ? 0x80 : 0) | 126;
-      head.writeUInt16BE(n, 2);
-    } else {
-      head = Buffer.alloc(10);
-      head[0] = 0x80 | opcode;
-      head[1] = (masked ? 0x80 : 0) | 127;
-      head.writeBigUInt64BE(BigInt(n), 2);
-    }
-    if (!masked) return Buffer.concat([head, payload]);
+    const head = frameHeader(opcode, n, true);
     const mask = crypto.randomBytes(4);
-    const maskedBuf = Buffer.allocUnsafe(n);
-    for (let i = 0; i < n; i += 1) maskedBuf[i] = payload[i] ^ mask[i % 4];
-    return Buffer.concat([head, mask, maskedBuf]);
+    const body = Buffer.allocUnsafe(n);
+    for (let i = 0; i < n; i += 1) body[i] = payload[i] ^ mask[i % 4];
+    this.sock.write(head);
+    this.sock.write(mask);
+    if (n) this.sock.write(body);
   }
 
   sendText(text) {
-    this.sock.write(this._frame(0x1, Buffer.from(text, "utf8"), true));
+    this._writeFrame(0x1, Buffer.from(text, "utf8"));
   }
 
   sendPong(payload = Buffer.alloc(0)) {
-    this.sock.write(this._frame(0xa, payload, true));
+    this._writeFrame(0xa, payload);
   }
 
   async readN(n) {
-    while (this.buf.length < n) {
-      if (this.closed) throw new Error("连接已关闭");
-      await new Promise((r) => this.waiters.push(r));
-    }
-    const out = this.buf.subarray(0, n);
-    this.buf = this.buf.subarray(n);
-    return out;
+    return this.reader.readN(n);
   }
 
   async recvText() {
@@ -381,6 +442,7 @@ class WS {
   }
 
   close() {
+    this.reader.markClosed();
     try { this.sock.destroy(); } catch { /* ignore */ }
   }
 }
@@ -389,46 +451,23 @@ class WS {
 class WsServerConn {
   constructor(sock, initialBuf = Buffer.alloc(0)) {
     this.sock = sock;
-    this.buf = initialBuf;
-    this.waiters = [];
     this.parts = [];
     this.partsBytes = 0;
     this.closed = false;
-    sock.on("data", (d) => {
-      this.buf = Buffer.concat([this.buf, d]);
-      this._wake();
-    });
-    const done = () => {
+    this.reader = new SocketReader(sock, initialBuf, () => {
       if (this.closed) return;
       this.closed = true;
-      this._wake();
       try { sock.destroy(); } catch { /* ignore */ }
-    };
-    sock.on("close", done);
-    sock.on("end", done);
-    sock.on("error", done);
-  }
-
-  _wake() {
-    const ws = this.waiters;
-    this.waiters = [];
-    ws.forEach((w) => w());
+    });
   }
 
   sendFrame(opcode, payload = Buffer.alloc(0)) {
     if (this.closed) return;
     const n = payload.length;
-    let head;
-    if (n < 126) {
-      head = Buffer.from([0x80 | opcode, n]);
-    } else if (n < 65536) {
-      head = Buffer.alloc(4);
-      head[0] = 0x80 | opcode; head[1] = 126; head.writeUInt16BE(n, 2);
-    } else {
-      head = Buffer.alloc(10);
-      head[0] = 0x80 | opcode; head[1] = 127; head.writeBigUInt64BE(BigInt(n), 2);
-    }
-    try { this.sock.write(Buffer.concat([head, payload])); } catch { /* ignore */ }
+    try {
+      this.sock.write(frameHeader(opcode, n, false));
+      if (n) this.sock.write(payload);
+    } catch { /* ignore */ }
   }
 
   sendText(text) {
@@ -441,20 +480,14 @@ class WsServerConn {
     p.writeUInt16BE(code, 0);
     this.sendFrame(0x8, p);
     this.closed = true;
-    this._wake();
+    this.reader.markClosed();
     try { this.sock.end(); } catch { /* ignore */ }
     const t = setTimeout(() => { try { this.sock.destroy(); } catch { /* ignore */ } }, 200);
     t.unref?.();
   }
 
   async readN(n) {
-    while (this.buf.length < n) {
-      if (this.closed) throw new Error("连接已关闭");
-      await new Promise((r) => this.waiters.push(r));
-    }
-    const out = this.buf.subarray(0, n);
-    this.buf = this.buf.subarray(n);
-    return out;
+    return this.reader.readN(n);
   }
 
   async recvText() {
@@ -473,7 +506,6 @@ class WsServerConn {
       const mask = masked ? await this.readN(4) : null;
       let payload = await this.readN(len);
       if (mask) {
-        payload = Buffer.from(payload); // readN 返回的是视图，先拷贝再解码 mask
         for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4];
       }
       if (op === 0x8) {
@@ -634,9 +666,10 @@ class Upstream {
     conn.owned.add(sid);
   }
 
-  addClient(conn) {
+  addClient(conn, mainSession = null) {
     this.clients.add(conn);
     if (conn.kind === "browser") this.browserClients.add(conn);
+    if (mainSession) this._registerSession(mainSession, conn);
   }
 
   cleanupClient(conn) {
@@ -645,7 +678,13 @@ class Upstream {
     this.clients.delete(conn);
     this.browserClients.delete(conn);
     for (const [id, p] of [...this.pending]) {
-      if (!p.internal && p.conn === conn) this.pending.delete(id);
+      if (p.internal || p.conn !== conn) continue;
+      if (p.method === "Target.createBrowserContext") {
+        // 客户端可能已断开但响应还在路上：保留条目，收到响应后补发 dispose。
+        p.conn = null;
+      } else {
+        this.pending.delete(id);
+      }
     }
     const owned = [...conn.owned];
     conn.owned.clear();
@@ -688,7 +727,13 @@ class Upstream {
         return;
       }
       const conn = p.conn;
-      if (!conn || conn.closed) return;
+      if (!conn || conn.closed) {
+        if (p.method === "Target.createBrowserContext" && !msg.error
+            && msg.result && typeof msg.result.browserContextId === "string" && msg.result.browserContextId) {
+          this.sendFire("Target.disposeBrowserContext", { browserContextId: msg.result.browserContextId });
+        }
+        return;
+      }
       const out = { ...msg, id: p.origId };
       if (p.wrappedMain && out.sessionId === p.wrappedMain) delete out.sessionId;
       if (!msg.error && out.result && typeof out.result === "object") {
@@ -819,6 +864,20 @@ function proxyHttp(req, res) {
     headers[k] = v;
   }
   headers.host = `127.0.0.1:${BROWSER_PORT}`;
+  let settled = false;
+  const failUpstream = (e) => {
+    if (settled) return;
+    settled = true;
+    if (res.headersSent) {
+      try { res.destroy(); } catch { /* ignore */ }
+    } else {
+      try {
+        res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8", "Connection": "close" });
+        res.end(`upstream debug port error: ${e && e.message ? e.message : e}`);
+      } catch { /* ignore */ }
+    }
+    auditHttp(req, 502, "upstream_error");
+  };
   const up = http.request({
     host: "127.0.0.1",
     port: BROWSER_PORT,
@@ -828,7 +887,11 @@ function proxyHttp(req, res) {
   }, (upRes) => {
     const chunks = [];
     upRes.on("data", (d) => chunks.push(d));
+    upRes.on("error", failUpstream);
+    upRes.on("aborted", () => failUpstream(new Error("upstream response aborted")));
     upRes.on("end", () => {
+      if (settled) return;
+      settled = true;
       let body = Buffer.concat(chunks);
       const reqHost = (req.headers.host || `127.0.0.1:${LISTEN_PORT}`).trim();
       for (const oldHost of [`127.0.0.1:${BROWSER_PORT}`, `localhost:${BROWSER_PORT}`, `[::1]:${BROWSER_PORT}`]) {
@@ -849,13 +912,9 @@ function proxyHttp(req, res) {
       auditHttp(req, status);
     });
   });
-  up.on("error", (e) => {
-    if (!res.headersSent) {
-      try { res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" }); } catch { /* ignore */ }
-    }
-    try { res.end(`upstream debug port error: ${e.message}`); } catch { /* ignore */ }
-    auditHttp(req, 502, "upstream_error");
-  });
+  up.on("error", failUpstream);
+  req.on("error", () => up.destroy());
+  req.on("aborted", () => up.destroy());
   req.pipe(up);
 }
 
@@ -865,6 +924,7 @@ function sendHttpPlain(res, code, message, extraHeaders = {}) {
     res.writeHead(code, {
       "Content-Type": "text/plain; charset=utf-8",
       "Content-Length": body.length,
+      "Connection": "close",
       ...extraHeaders,
     });
     res.end(body);
@@ -906,8 +966,7 @@ function startClient(socket, head, key, kind, mainSession, pathName = "") {
   const remote = normalizeRemote(socket.remoteAddress);
   const wsConn = new WsServerConn(socket, head);
   const conn = new Client(upstream, wsConn, kind, mainSession, remote);
-  upstream.addClient(conn);
-  if (mainSession) upstream._registerSession(mainSession, conn);
+  upstream.addClient(conn, mainSession);
   audit("ws_open", { remote, kind, path: pathName, status: 101 });
   conn.run();
 }
@@ -934,7 +993,13 @@ function handleUpgrade(req, socket, head) {
     return startClient(socket, head, key, "browser", null, u.pathname);
   }
   if (u.pathname.startsWith("/devtools/page/") && u.pathname.length > "/devtools/page/".length) {
-    const targetId = decodeURIComponent(u.pathname.slice("/devtools/page/".length));
+    let targetId;
+    try {
+      targetId = decodeURIComponent(u.pathname.slice("/devtools/page/".length));
+    } catch {
+      auditHttp(req, 400, "bad_url");
+      return rawHttpError(socket, 400, "bad request url");
+    }
     upstream.invoke("Target.attachToTarget", { targetId, flatten: true }, 30000)
       .then((r) => {
         const sid = r && r.sessionId;
@@ -961,7 +1026,7 @@ server.on("upgrade", handleUpgrade);
 async function main() {
   if (AUDIT_LOG_PATH) {
     try {
-      fs.closeSync(fs.openSync(AUDIT_LOG_PATH, "a"));
+      AUDIT_FD = fs.openSync(AUDIT_LOG_PATH, "a");
     } catch (e) {
       console.error(`[daemon] cannot open audit log ${AUDIT_LOG_PATH}: ${e.message}`);
       process.exit(1);

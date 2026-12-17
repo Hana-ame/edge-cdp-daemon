@@ -128,7 +128,7 @@ ws://127.0.0.1:9411/devtools/page/<targetId>     # 与浏览器 /json/list 返�
 | `--log <path>` | `CDP_DAEMON_LOG` | 不记录 | 仅含元数据的 JSONL 审计日志路径 |
 | `--no-focus` | `CDP_DAEMON_NO_FOCUS`（`1`/`true`/`yes`/`on`） | 关闭 | 新标签页注入 `background:true`，屏蔽 `Target.activateTarget` / `Page.bringToFront` |
 | — | `CDP_DEVTOOLS_PORT_FILE` | Edge 稳定版默认目录 | `DevToolsActivePort` 路径 |
-| — | `CDP_CONNECT_TIMEOUT` | `0`（永久等待） | 等待人工确认的握手超时（秒 / 毫秒）；`0`、负数、`inf`、`forever`、留空 = 不超时 |
+| — | `CDP_CONNECT_TIMEOUT` | `0`（永久等待） | 等待人工确认的握手超时（秒数，三个实现统一；支持小数）；`0`、负数、`inf`、`forever`、留空 = 不超时 |
 
 ## Windows 单文件 exe（GitHub Release 自动构建）
 

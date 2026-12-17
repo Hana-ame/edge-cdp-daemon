@@ -134,14 +134,15 @@ def _parse_config(argv=None):
     }
 
 
-PORT_FILE = os.environ.get("CDP_DEVTOOLS_PORT_FILE", DEFAULT_PORT_FILE)
+PORT_FILE = DEFAULT_PORT_FILE
 LISTEN_HOST = "127.0.0.1"
-LISTEN_PORT = int(os.environ.get("CDP_DAEMON_PORT", "9411"))
+LISTEN_PORT = 9411
 BROWSER_PORT = 0
 BROWSER_WS_PATH = ""
-CONNECT_TIMEOUT = _parse_connect_timeout(os.environ.get("CDP_CONNECT_TIMEOUT"))
+CONNECT_TIMEOUT = None
 AUTH_TOKEN = ""
 AUDIT_LOG_PATH = None
+AUDIT_FILE = None
 NO_FOCUS = False
 AUDIT_LOCK = threading.Lock()
 upstream = None
@@ -157,15 +158,15 @@ def _utc_iso():
 
 def _audit(event, **fields):
     """仅记录元数据的 JSONL 审计日志；绝不写入 token、请求/响应体或 CDP params。"""
-    if not AUDIT_LOG_PATH:
+    if AUDIT_FILE is None:
         return
     rec = {"ts": _utc_iso(), "event": event}
     rec.update(fields)
     line = json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n"
     with AUDIT_LOCK:
         try:
-            with open(AUDIT_LOG_PATH, "a", encoding="utf-8") as f:
-                f.write(line)
+            AUDIT_FILE.write(line)
+            AUDIT_FILE.flush()
         except OSError:
             pass
 
@@ -212,7 +213,47 @@ def _bearer_ok(header_value):
     parts = header_value.strip().split(None, 1)
     if len(parts) != 2 or parts[0].lower() != "bearer":
         return False
-    return hmac.compare_digest(parts[1].strip(), AUTH_TOKEN)
+    # compare_digest(str, str) rejects non-ASCII strings; always compare bytes.
+    return hmac.compare_digest(parts[1].strip().encode("utf-8"), AUTH_TOKEN.encode("utf-8"))
+
+
+def _ws_try_pop_frame(buf):
+    """从 bytearray 缓冲里切出一个完整帧并原地消费；不完整返回 None。
+
+    上游（server→daemon）帧不 mask，下游（daemon→server 的客户端帧）应 mask；
+    这里两种都接受，并在必要时原地解 mask。
+    """
+    if len(buf) < 2:
+        return None
+    b1, b2 = buf[0], buf[1]
+    fin, opcode, masked = b1 & 0x80, b1 & 0x0F, bool(b2 & 0x80)
+    n = b2 & 0x7F
+    idx = 2
+    if n == 126:
+        if len(buf) < 4:
+            return None
+        n = struct.unpack(">H", buf[2:4])[0]
+        idx = 4
+    elif n == 127:
+        if len(buf) < 10:
+            return None
+        n = struct.unpack(">Q", buf[2:10])[0]
+        idx = 10
+    if n > MAX_WS_FRAME:
+        raise ValueError("ws frame too large")
+    mask = None
+    if masked:
+        if len(buf) < idx + 4:
+            return None
+        mask = bytes(buf[idx:idx + 4])
+        idx += 4
+    if len(buf) < idx + n:
+        return None
+    payload = bytes(buf[idx:idx + n])
+    if mask is not None:
+        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    del buf[:idx + n]
+    return fin, opcode, payload
 
 
 class WS:
@@ -223,7 +264,7 @@ class WS:
         hostport, path = rest.split("/", 1)
         host, port = hostport.rsplit(":", 1) if ":" in hostport else (hostport, "80")
         self.s = socket.create_connection((host, int(port)), timeout=timeout)
-        self.buf = b""
+        self.buf = bytearray()
         self.wlock = threading.Lock()
         key = base64.b64encode(os.urandom(16)).decode()
         # 注意：不能带 Origin 头，否则浏览器 403 拒绝
@@ -242,10 +283,20 @@ class WS:
             if not chunk:
                 raise ConnectionError("握手期间连接被关闭")
             head += chunk
-        head, self.buf = head.split(b"\r\n\r\n", 1)
+        head, leftover = head.split(b"\r\n\r\n", 1)
+        self.buf = bytearray(leftover)
         status = head.split(b"\r\n")[0].decode("utf-8", "replace")
         if " 101 " not in status + " ":
             raise ConnectionError("握手失败: " + head.decode("utf-8", "replace")[:300])
+        expected_accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+        got_accept = ""
+        for line in head.split(b"\r\n")[1:]:
+            name, sep, value = line.partition(b":")
+            if sep and name.strip().lower() == b"sec-websocket-accept":
+                got_accept = value.strip().decode("utf-8", "replace")
+                break
+        if got_accept.lower() != expected_accept.lower():
+            raise ConnectionError("握手失败: bad Sec-WebSocket-Accept")
         # 握手完成后取消读超时：连接可能长时间空闲，不能因 idle 被 drop
         self.s.settimeout(None)
 
@@ -269,39 +320,17 @@ class WS:
     def send_pong(self, payload=b""):
         self._send_frame(0xA, payload)
 
-    def _decode_frame(self):
-        """从缓冲里切出一个完整帧；数据不够就返回 None（剩余字节保留在 self.buf）。"""
-        b = self.buf
-        if len(b) < 2:
-            return None
-        b1, b2 = b[0], b[1]
-        fin, opcode, n = b1 & 0x80, b1 & 0x0F, b2 & 0x7F
-        idx = 2
-        if n == 126:
-            if len(b) < 4:
-                return None
-            n = struct.unpack(">H", b[2:4])[0]
-            idx = 4
-        elif n == 127:
-            if len(b) < 10:
-                return None
-            n = struct.unpack(">Q", b[2:10])[0]
-            idx = 10
-        if n > MAX_WS_FRAME:
-            raise ConnectionError("ws frame too large")
-        if len(b) < idx + n:
-            return None
-        payload = b[idx:idx + n]
-        self.buf = b[idx + n:]
-        return fin, opcode, payload
-
     def recv_text(self, timeout=None):
         """读取一条完整文本消息。timeout 秒内没读到则抛 TimeoutError，已缓存半帧不丢。"""
         parts = []
+        total = 0
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             while True:
-                fr = self._decode_frame()
+                try:
+                    fr = _ws_try_pop_frame(self.buf)
+                except ValueError:
+                    raise ConnectionError("ws frame too large")
                 if fr is None:
                     break
                 fin, opcode, payload = fr
@@ -317,7 +346,8 @@ class WS:
                     continue
                 if opcode in (0x0, 0x1, 0x2):
                     parts.append(payload)
-                    if sum(len(p) for p in parts) > MAX_WS_MESSAGE:
+                    total += len(payload)
+                    if total > MAX_WS_MESSAGE:
                         raise ConnectionError("ws message too large")
                 if fin:
                     return b"".join(parts).decode("utf-8", "replace")
@@ -333,46 +363,13 @@ class WS:
                 chunk = self.s.recv(65536)
             if not chunk:
                 raise ConnectionError("连接已关闭")
-            self.buf += chunk
+            self.buf.extend(chunk)
 
     def close(self):
         try:
             self.s.close()
         except OSError:
             pass
-
-
-def _ws_parse_frame(buf):
-    """从 buf 切出一个完整帧（客户端 → 服务端方向可能带 mask）。不完整返回 None。"""
-    if len(buf) < 2:
-        return None
-    b1, b2 = buf[0], buf[1]
-    fin, opcode, masked, n = b1 & 0x80, b1 & 0x0F, bool(b2 & 0x80), b2 & 0x7F
-    idx = 2
-    if n == 126:
-        if len(buf) < 4:
-            return None
-        n = struct.unpack(">H", buf[2:4])[0]
-        idx = 4
-    elif n == 127:
-        if len(buf) < 10:
-            return None
-        n = struct.unpack(">Q", buf[2:10])[0]
-        idx = 10
-    if n > MAX_WS_FRAME:
-        raise ValueError("ws frame too large")
-    mask = None
-    if masked:
-        if len(buf) < idx + 4:
-            return None
-        mask = buf[idx:idx + 4]
-        idx += 4
-    if len(buf) < idx + n:
-        return None
-    payload = buf[idx:idx + n]
-    if mask:
-        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-    return fin, opcode, payload, buf[idx + n:]
 
 
 def _frame_bytes(opcode, payload=b""):
@@ -431,7 +428,7 @@ class WSConn:
 class Client:
     """一个下游 CDP 客户端连接：browser 级（共享上游顶层通道）或 page 级（独占一个 session）。"""
 
-    def __init__(self, wsconn, kind, main_session=None, remote=""):
+    def __init__(self, wsconn, kind, main_session=None, remote="", ready=True):
         self.wsconn = wsconn
         self.kind = kind  # "browser" | "page"
         self.main_session = main_session
@@ -439,14 +436,31 @@ class Client:
         self.owned = set()  # 归属本客户端的 sessionId 集合
         self.contexts = set()  # 本客户端通过 Target.createBrowserContext 创建的 contextId
         self.closed = False
+        self._lock = threading.Lock()
+        self._ready = ready
+        self._outbox = []
 
     def send_json(self, obj):
         if self.closed:
             return
-        try:
-            self.wsconn.send_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
-        except Exception:  # noqa: BLE001
-            pass
+        text = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        with self._lock:
+            if self.closed:
+                return
+            if not self._ready:
+                self._outbox.append(text)
+                return
+            self.wsconn.send_text(text)
+
+    def mark_ready(self):
+        """握手响应发出后再放行上游事件，保证 101 之前不会写出 WS 帧。"""
+        with self._lock:
+            if self.closed or self._ready:
+                return
+            self._ready = True
+            queued, self._outbox = self._outbox, []
+            for text in queued:
+                self.wsconn.send_text(text)
 
 
 class Upstream:
@@ -535,11 +549,13 @@ class Upstream:
         self.session_owner[sid] = conn
         conn.owned.add(sid)
 
-    def add_client(self, conn):
+    def add_client(self, conn, main_session=None):
         with self.lock:
             self.clients.add(conn)
             if conn.kind == "browser":
                 self.browser_clients.add(conn)
+            if main_session:
+                self._register_session(main_session, conn)
 
     def cleanup_client(self, conn):
         if conn.closed:
@@ -548,8 +564,14 @@ class Upstream:
         with self.lock:
             self.clients.discard(conn)
             self.browser_clients.discard(conn)
-            for iid in [i for i, p in self.pending.items() if p.get("conn") is conn]:
-                self.pending.pop(iid, None)
+            for iid, p in list(self.pending.items()):
+                if p.get("conn") is not conn:
+                    continue
+                if p.get("method") == "Target.createBrowserContext":
+                    # 响应可能马上到达；保留条目，收到 response 后再清理新建的 context。
+                    p["conn"] = None
+                else:
+                    self.pending.pop(iid, None)
             owned = [sid for sid, oc in self.session_owner.items() if oc is conn]
             for sid in owned:
                 self.session_owner.pop(sid, None)
@@ -590,6 +612,9 @@ class Upstream:
                 return
             conn = p["conn"]
             if conn is None or conn.closed:
+                # 客户端在 createBrowserContext 响应返回前断开：补发 dispose，避免遗留 context。
+                if p.get("method") == "Target.createBrowserContext":
+                    self._dispose_orphan_context(msg)
                 return
             out = dict(msg)
             out["id"] = p["orig_id"]
@@ -652,6 +677,16 @@ class Upstream:
                     if oc is not None:
                         oc.owned.discard(child)
         self._broadcast_browser(msg)
+
+    def _dispose_orphan_context(self, msg):
+        if msg.get("error"):
+            return
+        result = msg.get("result")
+        if not isinstance(result, dict):
+            return
+        cid = result.get("browserContextId")
+        if isinstance(cid, str) and cid:
+            self.send_fire("Target.disposeBrowserContext", {"browserContextId": cid})
 
     def handle_client_text(self, conn, raw):
         if conn.closed or self.closed:
@@ -744,6 +779,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def parse_request(self):
+        # 所有 HTTP 方法（包括未实现的）统一走同一次安全门禁，再进入方法分发。
+        if not super().parse_request():
+            return False
+        if not self._security_check():
+            self.close_connection = True
+            return False
+        return True
+
     def _audit_http(self, status, reason=None):
         fields = dict(remote=self.client_address[0], method=getattr(self, "command", ""),
                       path=_path_only(getattr(self, "path", "")), status=status)
@@ -753,10 +797,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _plain(self, code, text, extra_headers=None, reason=None):
         body = text.encode("utf-8")
+        self.close_connection = True
         try:
             self.send_response(code)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             for k, v in (extra_headers or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -838,41 +884,18 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- HTTP 方法：统一安全门禁后全部透明代理（浏览器调试端口有的接口这里都有，没有的也没有） ----
     def do_GET(self):
-        if not self._security_check():
-            return
         if self.headers.get("Upgrade", "").strip().lower() == "websocket":
             return self.handle_ws()
-        self._proxy_http()
+        return self._proxy_http()
 
     def do_HEAD(self):
-        if not self._security_check():
-            return
-        self._proxy_http()
+        return self._proxy_http()
 
-    def do_POST(self):
-        if not self._security_check():
-            return
-        self._proxy_http()
-
-    def do_PUT(self):
-        if not self._security_check():
-            return
-        self._proxy_http()
-
-    def do_PATCH(self):
-        if not self._security_check():
-            return
-        self._proxy_http()
-
-    def do_DELETE(self):
-        if not self._security_check():
-            return
-        self._proxy_http()
-
-    def do_OPTIONS(self):
-        if not self._security_check():
-            return
-        self._proxy_http()
+    do_POST = do_HEAD
+    do_PUT = do_HEAD
+    do_PATCH = do_HEAD
+    do_DELETE = do_HEAD
+    do_OPTIONS = do_HEAD
 
     # ---- WebSocket：标准 CDP 端点 ----
     def handle_ws(self):
@@ -901,21 +924,19 @@ class Handler(BaseHTTPRequestHandler):
         acc = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
         conn = None
         try:
+            conn = Client(WSConn(self.connection), kind, main_session,
+                          remote=self.client_address[0], ready=False)
+            upstream.add_client(conn, main_session)
+            self.close_connection = True
             self.wfile.write((
                 "HTTP/1.1 101 Switching Protocols\r\n"
                 "Upgrade: websocket\r\n"
                 "Connection: Upgrade\r\n"
                 f"Sec-WebSocket-Accept: {acc}\r\n\r\n").encode())
             self.wfile.flush()
-            self.close_connection = True
-            conn = Client(WSConn(self.connection), kind, main_session,
-                          remote=self.client_address[0])
-            upstream.add_client(conn)
-            if main_session:
-                with upstream.lock:
-                    upstream._register_session(main_session, conn)
             _audit("ws_open", remote=self.client_address[0], kind=kind,
                    path=_path_only(self.path), status=101)
+            conn.mark_ready()
             self._read_client_ws(conn)
         except Exception:  # noqa: BLE001
             pass
@@ -926,7 +947,7 @@ class Handler(BaseHTTPRequestHandler):
     def _read_client_ws(self, conn):
         parts = []
         parts_size = 0
-        buf = b""
+        buf = bytearray()
         while not conn.closed:
             try:
                 chunk = self.rfile.read1(65536)
@@ -934,16 +955,16 @@ class Handler(BaseHTTPRequestHandler):
                 break
             if not chunk:
                 break
-            buf += chunk
+            buf.extend(chunk)
             while True:
                 try:
-                    fr = _ws_parse_frame(buf)
+                    fr = _ws_try_pop_frame(buf)
                 except ValueError:
                     conn.wsconn.close(1009, "message too big")
                     return
                 if fr is None:
                     break
-                fin, opcode, payload, buf = fr
+                fin, opcode, payload = fr
                 if opcode == 0x8:
                     conn.wsconn.close(1000)
                     return
@@ -967,7 +988,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     global PORT_FILE, LISTEN_HOST, LISTEN_PORT, BROWSER_PORT, BROWSER_WS_PATH, CONNECT_TIMEOUT
-    global AUTH_TOKEN, AUDIT_LOG_PATH, NO_FOCUS, upstream
+    global AUTH_TOKEN, AUDIT_LOG_PATH, AUDIT_FILE, NO_FOCUS, upstream
     cfg = _parse_config()
     PORT_FILE = cfg["port_file"]
     LISTEN_HOST = "127.0.0.1"
@@ -978,8 +999,7 @@ def main():
     NO_FOCUS = cfg["no_focus"]
     if AUDIT_LOG_PATH:
         try:
-            with open(AUDIT_LOG_PATH, "a", encoding="utf-8"):
-                pass
+            AUDIT_FILE = open(AUDIT_LOG_PATH, "a", encoding="utf-8", buffering=1)
         except OSError as e:  # noqa: BLE001
             _log_err(f"[daemon] cannot open audit log {AUDIT_LOG_PATH}: {e}")
             sys.exit(1)
