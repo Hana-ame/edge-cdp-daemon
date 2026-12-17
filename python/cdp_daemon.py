@@ -54,6 +54,26 @@ DEFAULT_PORT_FILE = os.path.join(
 )
 
 
+def _log(msg, stream=None):
+    """Windows 重定向 stdout 时默认编码可能是 cp1252，中文日志不能把守护进程搞崩。"""
+    stream = stream or sys.stdout
+    try:
+        stream.write(str(msg) + "\n")
+        stream.flush()
+    except Exception:  # noqa: BLE001
+        try:
+            buf = getattr(stream, "buffer", None)
+            if buf is not None:
+                buf.write((str(msg) + "\n").encode("utf-8", "replace"))
+                buf.flush()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _log_err(msg):
+    _log(msg, sys.stderr)
+
+
 def _parse_connect_timeout(raw):
     """握手等待人工确认的超时（秒）。0 / 负数 / inf / forever / 留空 → None = 永久等待。"""
     s = (raw or "").strip().lower()
@@ -353,20 +373,20 @@ class Upstream:
         if self.closed:
             return
         self.closed = True
-        print(f"[daemon] upstream closed: {why}; exiting (never reconnect)", flush=True)
-        with self.lock:
-            clients = list(self.clients)
-            self.clients.clear()
-            self.browser_clients.clear()
-        for c in clients:
-            try:
-                c.wsconn.close(1011, "upstream closed")
-            except Exception:  # noqa: BLE001
-                pass
-        self.ws.close()
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(1)
+        try:
+            _log(f"[daemon] upstream closed: {why}; exiting (never reconnect)")
+            with self.lock:
+                clients = list(self.clients)
+                self.clients.clear()
+                self.browser_clients.clear()
+            for c in clients:
+                try:
+                    c.wsconn.close(1011, "upstream closed")
+                except Exception:  # noqa: BLE001
+                    pass
+            self.ws.close()
+        finally:
+            os._exit(1)
 
     def _write_ws(self, raw_text):
         if self.closed:
@@ -749,21 +769,19 @@ def main():
         if not BROWSER_WS_PATH.startswith("/"):
             raise ValueError("invalid websocket path")
     except Exception as e:  # noqa: BLE001
-        print(f"[daemon] cannot read DevToolsActivePort {PORT_FILE}: {e}",
-              file=sys.stderr, flush=True)
+        _log_err(f"[daemon] cannot read DevToolsActivePort {PORT_FILE}: {e}")
         sys.exit(1)
 
-    print(f"[daemon] connecting ws://127.0.0.1:{BROWSER_PORT}{BROWSER_WS_PATH} ...", flush=True)
+    _log(f"[daemon] connecting ws://127.0.0.1:{BROWSER_PORT}{BROWSER_WS_PATH} ...")
     try:
         upstream = Upstream(f"ws://127.0.0.1:{BROWSER_PORT}{BROWSER_WS_PATH}")
     except Exception as e:  # noqa: BLE001
-        print(f"[daemon] connect failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        _log_err(f"[daemon] connect failed: {type(e).__name__}: {e}")
         sys.exit(1)
 
-    print(
+    _log(
         f"[daemon] connected (never reconnects); listening http://{LISTEN_HOST}:{LISTEN_PORT} "
-        "(public, anonymous)",
-        flush=True,
+        "(public, anonymous)"
     )
     try:
         QuietHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler).serve_forever()
