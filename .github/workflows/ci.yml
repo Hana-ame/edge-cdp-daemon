@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    name: smoke (python ${{ matrix.python }}, node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            python: "3.8"
+            node: "18"
+          - os: ubuntu-latest
+            python: "3.12"
+            node: "22"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Set up Node ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Syntax check
+        run: |
+          set -euo pipefail
+          python -m py_compile python/cdp_daemon.py tests/mock_cdp.py tests/ws_smoke.py
+          node --check node/cdp-daemon.mjs
+          echo "python: $(python --version), node: $(node --version)"
+
+      - name: Smoke test (mock CDP + Python & Node daemons)
+        run: |
+          set -euo pipefail
+          trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
+          mkdir -p tests/tmp
+          printf '9987\n/devtools/browser/mock-uuid\n' > tests/tmp/DevToolsActivePort
+          python tests/mock_cdp.py 9987 > mock.log 2>&1 &
+          sleep 0.5
+
+          export CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort
+          python python/cdp_daemon.py --port 9481 > py.log 2>&1 &
+          node node/cdp-daemon.mjs --port 9482 > node.log 2>&1 &
+          python python/cdp_daemon.py --port 9483 --token secret123 > py-token.log 2>&1 &
+          node node/cdp-daemon.mjs --port 9484 --token secret123 > node-token.log 2>&1 &
+
+          ready() { curl -fsS "$@" 2>/dev/null | grep -Eq '"ok": ?true'; }
+          for _ in $(seq 1 100); do
+            if ready http://127.0.0.1:9481/status \
+              && ready http://127.0.0.1:9482/status \
+              && ready -H 'Authorization: Bearer secret123' http://127.0.0.1:9483/status \
+              && ready -H 'Authorization: Bearer secret123' http://127.0.0.1:9484/status; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          python tests/ws_smoke.py 9481
+          python tests/ws_smoke.py 9482
+          python tests/ws_smoke.py 9483 secret123
+          python tests/ws_smoke.py 9484 secret123
+
+      - name: Dump logs on failure
+        if: failure()
+        run: |
+          for f in mock.log py.log node.log py-token.log node-token.log; do
+            if [ -f "$f" ]; then echo "===== $f"; cat "$f"; fi
+          done
