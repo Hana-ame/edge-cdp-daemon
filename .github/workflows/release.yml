@@ -55,7 +55,16 @@ jobs:
             echo "=== mock.log ==="; cat mock.log || true
             exit 1
           fi
+          set +e
           python tests/ws_smoke.py 9485
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "=== exe.log ==="; cat exe.log || true
+            echo "=== mock.log ==="; cat mock.log || true
+            tasklist.exe 2>/dev/null | grep -i edge-cdp-daemon || true
+            exit "$rc"
+          fi
           kill $(jobs -p) 2>/dev/null || true
 
       - name: Upload workflow artifact
