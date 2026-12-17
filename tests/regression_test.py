@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""全量自动化回归测试（覆盖 Python / Node / C++ 三端实现）。
+
+用法：
+  # 跑全部三端（自动编译 C++ 或用 --cpp-bin 指定已有可执行文件）
+  python tests/regression_test.py
+
+  # 仅跑指定实现（例如 CI 中单独测 Python/Node 或单独测 C++ exe）
+  python tests/regression_test.py --only python node
+  python tests/regression_test.py --only cpp --cpp-bin dist/edge-cdp-daemon-cpp-win64.exe
+"""
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tests"))
+import ws_smoke  # noqa: E402
+
+TOKEN = "reg-test-secret-token-0123456789abcdef"
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+ISO_MS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_http_ready(port, token=None, timeout=15.0):
+    deadline = time.time() + timeout
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    while time.time() < deadline:
+        try:
+            st, _, b = ws_smoke.http_req(port, "/json/version", headers=headers, timeout=1)
+            if st == 200 and b"webSocketDebuggerUrl" in b:
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.1)
+    raise RuntimeError(f"port {port} did not become ready within {timeout}s")
+
+
+def terminate_proc(proc):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+            proc.wait(timeout=3)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def start_mock(mock_port):
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / "tests" / "mock_cdp.py"), str(mock_port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    wait_http_ready(mock_port, token=None, timeout=10.0)
+    return proc
+
+
+def test_bad_upstream_accept(name, base_cmd, tmpdir):
+    """验证三端在缺失或大小写错误的 Sec-WebSocket-Accept 时均拒绝握手。"""
+    for mode in ("missing", "wrong_case"):
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(4)
+
+        def accept_one(srv_sock=srv, m=mode):
+            srv_sock.settimeout(8.0)
+            try:
+                c, _ = srv_sock.accept()
+                c.settimeout(5.0)
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    ch = c.recv(4096)
+                    if not ch:
+                        break
+                    buf += ch
+                key = ""
+                for line in buf.decode("utf-8", "replace").split("\r\n")[1:]:
+                    if line.lower().startswith("sec-websocket-key:"):
+                        key = line.split(":", 1)[1].strip()
+                        break
+                acc = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+                if m == "missing":
+                    resp = (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                    )
+                else:
+                    # 翻转 Base64 字母大小写（Base64 大小写敏感，必须拒绝）
+                    bad_acc = acc.swapcase()
+                    assert bad_acc != acc
+                    resp = (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {bad_acc}\r\n\r\n"
+                    )
+                c.sendall(resp.encode())
+                time.sleep(0.2)
+                c.close()
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                srv_sock.close()
+
+        t = threading.Thread(target=accept_one, daemon=True)
+        t.start()
+        port_file = tmpdir / f"DevToolsActivePort_{name}_{mode}"
+        port_file.write_text(f"{port}\n/devtools/browser/mock-uuid\n", encoding="utf-8")
+        env = dict(os.environ)
+        env["CDP_DEVTOOLS_PORT_FILE"] = str(port_file)
+        env["CDP_DAEMON_TOKEN"] = TOKEN
+        env["CDP_CONNECT_TIMEOUT"] = "5"
+        listen_port = free_port()
+        proc = subprocess.run(
+            base_cmd + ["--port", str(listen_port)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=10,
+        )
+        t.join(timeout=3)
+        assert proc.returncode != 0, (
+            f"[{name}] should reject upstream handshake with {mode} Sec-WebSocket-Accept, "
+            f"got rc={proc.returncode}, out={proc.stdout.decode('utf-8', 'replace')}"
+        )
+
+
+def test_open_mode_default(name, base_cmd, port_file):
+    """验证默认不开启 auth（不设 --token / CDP_DAEMON_TOKEN）且 GET / 提示 auth 关闭及配置位置。"""
+    listen_port = free_port()
+    env = dict(os.environ)
+    env["CDP_DEVTOOLS_PORT_FILE"] = str(port_file)
+    env.pop("CDP_DAEMON_TOKEN", None)
+    env["CDP_CONNECT_TIMEOUT"] = "10"
+
+    proc = subprocess.Popen(
+        base_cmd + ["--port", str(listen_port)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        wait_http_ready(listen_port, token=None, timeout=15.0)
+        ws_smoke.AUTH_TOKEN = ""
+
+        # 无 Authorization 头可直接访问 /json/version
+        st, _, b = ws_smoke.http_req(listen_port, "/json/version")
+        assert st == 200 and b"webSocketDebuggerUrl" in b, (st, b)
+
+        # GET / 明确提示 Auth: OFF 与 --token / CDP_DAEMON_TOKEN / Authorization: Bearer
+        st, h, b = ws_smoke.http_req(listen_port, "/")
+        assert st == 200, (st, b)
+        assert h.get("x-cdp-daemon-auth") == "off", h
+        assert b"Auth: OFF" in b, b
+        assert b"--token" in b and b"CDP_DAEMON_TOKEN" in b and b"Authorization: Bearer" in b, b
+        assert b"Inspectable pages" in b, b
+
+        # 无 Authorization 头可直接建立 WS 连接并收发 CDP
+        c = ws_smoke.WSClient("127.0.0.1", listen_port, ws_smoke.WS_PATH)
+        c.send_text({"id": 1, "method": "Browser.getVersion"})
+        r, _ = ws_smoke.recv_until_id(c, 1)
+        assert r["result"]["product"] == "MockEdge/1.0", r
+        c.close()
+
+        # 默认 0.0.0.0 允许非回环 Host 并正确改写 webSocketDebuggerUrl
+        code, _, b_lan = ws_smoke.raw_http(listen_port, (
+            f"GET /json/version HTTP/1.1\r\nHost: 192.168.1.50:{listen_port}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode())
+        assert code == 200 and f"ws://192.168.1.50:{listen_port}{ws_smoke.WS_PATH}".encode() in b_lan, (code, b_lan)
+
+        # Origin 与非法 Host 端口仍返回 403 / 421
+        code, _, _ = ws_smoke.raw_http(listen_port, (
+            f"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{listen_port}\r\n"
+            "Origin: https://evil.example\r\nConnection: close\r\n\r\n"
+        ).encode())
+        assert code == 403, code
+        code, _, _ = ws_smoke.raw_http(listen_port, (
+            f"GET /json/version HTTP/1.1\r\nHost: [::1]:99999\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode())
+        assert code == 421, code
+    finally:
+        terminate_proc(proc)
+        out_txt = proc.stdout.read().decode("utf-8", "replace") if proc.stdout else ""
+        assert f"http://0.0.0.0:{listen_port}" in out_txt, f"[{name}] expected 0.0.0.0 in startup log: {out_txt}"
+
+
+def test_no_focus_and_audit_and_stress(name, base_cmd, port_file, tmpdir):
+    """验证 --no-focus（WS + HTTP）、--log 审计 JSONL 脱敏与毫秒时间戳、并发断开压测。"""
+    listen_port = free_port()
+    audit_path = tmpdir / f"audit_{name}.jsonl"
+    env = dict(os.environ)
+    env["CDP_DEVTOOLS_PORT_FILE"] = str(port_file)
+    env["CDP_DAEMON_TOKEN"] = TOKEN
+    env["CDP_CONNECT_TIMEOUT"] = "10"
+
+    proc = subprocess.Popen(
+        base_cmd + ["--host", "127.0.0.1", "--port", str(listen_port), "--no-focus", "--log", str(audit_path)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        wait_http_ready(listen_port, token=TOKEN, timeout=15.0)
+        ws_smoke.AUTH_TOKEN = TOKEN
+
+        # 显式 --host 127.0.0.1 时，非回环 Host 返回 421
+        code, _, _ = ws_smoke.raw_http(listen_port, (
+            f"GET /json/version HTTP/1.1\r\nHost: evil.example:{listen_port}\r\n"
+            f"Authorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+        ).encode())
+        assert code == 421, code
+        # 触发一次 401 以验证审计日志不记录 token
+        code, _, _ = ws_smoke.raw_http(listen_port, (
+            f"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{listen_port}\r\n"
+            "Authorization: Bearer LEAK_CHECK_WRONG_TOKEN\r\nConnection: close\r\n\r\n"
+        ).encode())
+        assert code == 401, code
+
+        c = ws_smoke.WSClient("127.0.0.1", listen_port, ws_smoke.WS_PATH)
+        c.send_text({"id": 1, "method": "Mock.resetStats"})
+        ws_smoke.recv_until_id(c, 1)
+
+        # 1. --no-focus: Target.createTarget 注入 background: true
+        c.send_text({
+            "id": 2,
+            "method": "Target.createTarget",
+            "params": {"url": "https://secret-param.local/SECRET_PARAM_SHOULD_NOT_APPEAR"},
+        })
+        r, _ = ws_smoke.recv_until_id(c, 2)
+        assert r["result"].get("targetId"), r
+
+        # 2. --no-focus: Target.activateTarget & Page.bringToFront（含无 id）全部本地屏蔽
+        c.send_text({"id": 3, "method": "Target.activateTarget", "params": {"targetId": "T1"}})
+        r, _ = ws_smoke.recv_until_id(c, 3)
+        assert r == {"id": 3, "result": {}}, r
+        c.send_text({"id": 4, "method": "Page.bringToFront"})
+        r, _ = ws_smoke.recv_until_id(c, 4)
+        assert r == {"id": 4, "result": {}}, r
+        c.send_text({"method": "Target.activateTarget", "params": {"targetId": "T1"}})
+        c.send_text({"method": "Page.bringToFront"})
+
+        # 3. --no-focus: HTTP /json/activate/<id> 同样本地屏蔽，不转发给浏览器
+        st, _, body = ws_smoke.http_req(listen_port, "/json/activate/T1")
+        assert st == 200 and body == b"Target activated", (st, body)
+
+        # 核对 mock 状态：background=True，activate_count=0，http_activate_count=0
+        c.send_text({"id": 5, "method": "Mock.getState"})
+        st_r, _ = ws_smoke.recv_until_id(c, 5)
+        state = st_r["result"]
+        assert state["last_create_target_params"].get("background") is True, state
+        assert state["activate_count"] == 0, state
+        assert state["http_activate_count"] == 0, state
+
+        # 4. 并发连接/广播/快速断开压测（验证 C++ WsConn RAII 与 Python wlock 无竞态崩溃）
+        errors = []
+
+        def churn_worker(idx):
+            try:
+                for j in range(5):
+                    cli = ws_smoke.WSClient("127.0.0.1", listen_port, ws_smoke.WS_PATH, timeout=5)
+                    cli.send_text({"id": j + 1, "method": "Browser.getVersion"})
+                    if (idx + j) % 2 == 0:
+                        cli.recv_json()
+                    cli.close()
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"worker {idx}: {e}")
+
+        threads = [threading.Thread(target=churn_worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+        assert not errors, errors
+
+        # 确认守护进程在压测后依然健康
+        c.send_text({"id": 6, "method": "Browser.getVersion"})
+        r, _ = ws_smoke.recv_until_id(c, 6)
+        assert r["result"]["product"] == "MockEdge/1.0", r
+        c.close()
+        time.sleep(0.2)
+
+        # 5. 校验审计日志 JSONL 格式、毫秒时间戳与脱敏
+        raw_audit = audit_path.read_text(encoding="utf-8")
+        assert TOKEN not in raw_audit, "Bearer token leaked into audit log!"
+        assert "LEAK_CHECK_WRONG_TOKEN" not in raw_audit, "Wrong token leaked into audit log!"
+        assert "SECRET_PARAM_SHOULD_NOT_APPEAR" not in raw_audit, "CDP params leaked into audit log!"
+        records = [json.loads(line) for line in raw_audit.splitlines() if line.strip()]
+        assert len(records) >= 5, records
+        for rec in records:
+            assert ISO_MS_RE.match(rec.get("ts", "")), f"[{name}] bad ts precision: {rec}"
+        events = {rec["event"] for rec in records}
+        for required in ("startup", "http", "ws_open", "ws_close", "cdp_request", "cdp_blocked", "cdp_rewrite"):
+            assert required in events, f"[{name}] missing audit event {required}: {events}"
+    finally:
+        terminate_proc(proc)
+
+
+def run_suite_for(name, base_cmd, tmpdir):
+    print(f"=== Regression: {name} ===", flush=True)
+    # 1. 严格 Sec-WebSocket-Accept 校验
+    test_bad_upstream_accept(name, base_cmd, tmpdir)
+
+    mock_port = free_port()
+    mock_proc = start_mock(mock_port)
+    port_file = tmpdir / f"DevToolsActivePort_{name}"
+    port_file.write_text(f"{mock_port}\n/devtools/browser/mock-uuid\n", encoding="utf-8")
+
+    try:
+        # 2. 默认开放模式（不设 token）+ GET / 鉴权状态与传参提示
+        test_open_mode_default(name, base_cmd, port_file)
+
+        # 3. --no-focus + --log 审计 + 并发压测（显式开启 token）
+        test_no_focus_and_audit_and_stress(name, base_cmd, port_file, tmpdir)
+
+        # 3. 完整 ws_smoke（含安全门禁、chunked/413/400、Browser.close、深层 JSON、竞态清理、autoAttach、1002/1009、上游断开退出）
+        listen_port = free_port()
+        env = dict(os.environ)
+        env["CDP_DEVTOOLS_PORT_FILE"] = str(port_file)
+        env["CDP_DAEMON_TOKEN"] = TOKEN
+        env["CDP_CONNECT_TIMEOUT"] = "10"
+        daemon_proc = subprocess.Popen(
+            base_cmd + ["--port", str(listen_port)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            wait_http_ready(listen_port, token=TOKEN, timeout=15.0)
+            ws_smoke.AUTH_TOKEN = TOKEN
+            ws_smoke.run(listen_port)
+            # ws_smoke 末尾会触发 Mock.closeUpstream，确认 daemon 确实以非 0 退出
+            rc = daemon_proc.wait(timeout=8)
+            assert rc != 0, f"[{name}] expected non-zero exit after upstream close, got {rc}"
+        finally:
+            if daemon_proc.poll() is None:
+                terminate_proc(daemon_proc)
+    finally:
+        terminate_proc(mock_proc)
+    print(f"=== Regression: {name} PASSED ===", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--only", nargs="+", choices=["python", "node", "cpp"],
+                    default=["python", "node", "cpp"])
+    ap.add_argument("--cpp-bin", default=None, help="已编译的 C++ 可执行文件路径（未指定时自动用 g++ 编译）")
+    args = ap.parse_args()
+
+    with tempfile.TemporaryDirectory(prefix="edge_cdp_reg_") as td:
+        tmpdir = Path(td)
+        cmds = {}
+        if "python" in args.only:
+            cmds["python"] = [sys.executable, str(ROOT / "python" / "cdp_daemon.py")]
+        if "node" in args.only:
+            cmds["node"] = ["node", str(ROOT / "node" / "cdp-daemon.mjs")]
+        if "cpp" in args.only:
+            if args.cpp_bin:
+                cpp_bin = Path(args.cpp_bin).resolve()
+            else:
+                cpp_bin = tmpdir / ("edge-cdp-daemon-cpp.exe" if sys.platform == "win32" else "edge-cdp-daemon-cpp")
+                compile_cmd = [
+                    "g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    "-o", str(cpp_bin), str(ROOT / "cpp" / "cdp_daemon.cpp"),
+                ]
+                if sys.platform == "win32":
+                    compile_cmd += ["-lws2_32", "-lbcrypt"]
+                subprocess.run(compile_cmd, check=True)
+            cmds["cpp"] = [str(cpp_bin)]
+
+        for name in args.only:
+            run_suite_for(name, cmds[name], tmpdir)
+
+
+if __name__ == "__main__":
+    main()

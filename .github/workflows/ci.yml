@@ -37,7 +37,7 @@ jobs:
       - name: Syntax check
         run: |
           set -euo pipefail
-          python -m py_compile python/cdp_daemon.py tests/mock_cdp.py tests/ws_smoke.py
+          python -m py_compile python/cdp_daemon.py tests/mock_cdp.py tests/ws_smoke.py tests/regression_test.py
           node --check node/cdp-daemon.mjs
           echo "python: $(python --version), node: $(node --version)"
 
@@ -66,6 +66,9 @@ jobs:
 
           python tests/ws_smoke.py 9481
           python tests/ws_smoke.py 9482
+
+      - name: Full regression test (Python & Node)
+        run: python tests/regression_test.py --only python node
 
       - name: Dump logs on failure
         if: failure()

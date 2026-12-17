@@ -18,13 +18,20 @@ from urllib.parse import parse_qs, urlparse
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9987
 WS_PATH = "/devtools/browser/mock-uuid"
+STATE_LOCK = threading.Lock()
 STATE = {
     "targets": [{"targetId": "T1", "type": "page", "title": "Mock Page",
                  "url": "https://mock.local/"}],
     "seq": 1,
     "session_seq": 0,
     "sessions": {},
+    "context_seq": 0,
+    "contexts": set(),
     "conns": 0,
+    "browser_close_count": 0,
+    "activate_count": 0,
+    "http_activate_count": 0,
+    "last_create_target_params": None,
 }
 PNG = base64.b64encode(bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
@@ -138,8 +145,12 @@ def handle_http(method, raw_path, headers, body):
     if path.startswith("/json/activate/"):
         tid = path[len("/json/activate/"):]
         if any(t["targetId"] == tid for t in STATE["targets"]):
+            with STATE_LOCK:
+                STATE["http_activate_count"] += 1
             return text_response("Target activated")
         return text_response("No such target id: " + tid, 404)
+    if path == "/json/echo":
+        return json_response({"method": method, "len": len(body), "body": body.decode("utf-8", "replace")})
     if path.startswith("/json/close/"):
         tid = path[len("/json/close/"):]
         before = len(STATE["targets"])
@@ -163,24 +174,78 @@ def handle(msg):
     if sid is not None and STATE["sessions"].get(sid) not in {
             t["targetId"] for t in STATE["targets"]}:
         raise MockError(-32001, "Session with given id not found.")
+    if m == "Browser.close":
+        with STATE_LOCK:
+            STATE["browser_close_count"] += 1
+        return {}
+    if m in ("Target.activateTarget", "Page.bringToFront"):
+        with STATE_LOCK:
+            STATE["activate_count"] += 1
+        return {}
     if m == "Browser.getVersion":
         return {"product": "MockEdge/1.0", "protocolVersion": "1.3"}
     if m == "Target.getTargets":
         return {"targetInfos": STATE["targets"]}
     if m == "Target.createTarget":
+        with STATE_LOCK:
+            STATE["last_create_target_params"] = dict(p)
         t = new_target(p.get("url", "about:blank"))
         return {"targetId": t["targetId"]}
+    if m == "Target.createBrowserContext":
+        delay_ms = p.get("delay_ms", 0)
+        if isinstance(delay_ms, (int, float)) and delay_ms > 0:
+            time.sleep(min(delay_ms, 5000) / 1000.0)
+        with STATE_LOCK:
+            STATE["context_seq"] += 1
+            cid = f"CTX-{STATE['context_seq']}"
+            STATE["contexts"].add(cid)
+        return {"browserContextId": cid}
+    if m == "Target.disposeBrowserContext":
+        cid = p.get("browserContextId")
+        with STATE_LOCK:
+            STATE["contexts"].discard(cid)
+        return {}
+    if m == "Target.setAutoAttach":
+        return {}
     if m == "Target.attachToTarget":
         tid = p.get("targetId", "?")
+        delay_ms = p.get("delay_ms", 0)
+        if isinstance(delay_ms, (int, float)) and delay_ms > 0:
+            time.sleep(min(delay_ms, 5000) / 1000.0)
         if not any(t["targetId"] == tid for t in STATE["targets"]):
             raise MockError(-32000, "No target with given id")
-        STATE["session_seq"] += 1
-        new_sid = f"S-{tid}-{STATE['session_seq']}"
-        STATE["sessions"][new_sid] = tid
+        with STATE_LOCK:
+            STATE["session_seq"] += 1
+            new_sid = f"S-{tid}-{STATE['session_seq']}"
+            STATE["sessions"][new_sid] = tid
         return {"sessionId": new_sid}
     if m == "Target.detachFromTarget":
-        STATE["sessions"].pop(p.get("sessionId"), None)
+        with STATE_LOCK:
+            STATE["sessions"].pop(p.get("sessionId"), None)
         return {}
+    if m == "Mock.getState":
+        with STATE_LOCK:
+            return {
+                "browser_close_count": STATE["browser_close_count"],
+                "activate_count": STATE["activate_count"],
+                "http_activate_count": STATE["http_activate_count"],
+                "last_create_target_params": STATE["last_create_target_params"],
+                "sessions": sorted(STATE["sessions"].keys()),
+                "contexts": sorted(STATE["contexts"]),
+            }
+    if m == "Mock.resetStats":
+        with STATE_LOCK:
+            STATE["browser_close_count"] = 0
+            STATE["activate_count"] = 0
+            STATE["http_activate_count"] = 0
+            STATE["last_create_target_params"] = None
+        return {}
+    if m == "Mock.echoDeep":
+        depth = int(p.get("depth", 250))
+        obj = {"leaf": "ok"}
+        for _ in range(depth):
+            obj = {"n": obj}
+        return obj
     if m == "Target.closeTarget":
         tid = p.get("targetId")
         STATE["targets"] = [t for t in STATE["targets"] if t["targetId"] != tid]
@@ -257,6 +322,29 @@ def serve_ws(sock, headers, leftover=b""):
                 if msg.get("sessionId") is not None:
                     out["sessionId"] = msg.get("sessionId")
                 send_text(sock, json.dumps(out))
+                continue
+            if m == "Mock.triggerAutoAttach":
+                with STATE_LOCK:
+                    STATE["session_seq"] += 1
+                    auto_sid = f"S-AUTO-{STATE['session_seq']}"
+                    STATE["sessions"][auto_sid] = "T1"
+                send_text(sock, json.dumps({
+                    "method": "Target.attachedToTarget",
+                    "params": {"sessionId": auto_sid, "targetInfo": STATE["targets"][0]},
+                }))
+                send_text(sock, json.dumps({
+                    "method": "Runtime.consoleAPICalled",
+                    "sessionId": auto_sid,
+                    "params": {"type": "auto", "args": []},
+                }))
+                out = {"id": msg["id"], "result": {"sessionId": auto_sid}}
+                send_text(sock, json.dumps(out))
+                continue
+            if msg.get("id") is None:
+                try:
+                    handle(msg)
+                except Exception:
+                    pass
                 continue
             if (m == "Runtime.evaluate"
                     and (msg.get("params") or {}).get("expression") == "__event__"):

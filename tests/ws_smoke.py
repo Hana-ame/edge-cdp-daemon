@@ -154,6 +154,38 @@ def http_req(port, path, method="GET", body=None, headers=None, timeout=15):
         conn.close()
 
 
+def raw_http(port, raw_bytes, timeout=5):
+    s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    s.settimeout(timeout)
+    try:
+        s.sendall(raw_bytes)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        lines = head.decode("utf-8", "replace").split("\r\n")
+        status_line = lines[0] if lines else ""
+        parts = status_line.split(" ", 2)
+        code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        hdrs = {}
+        for ln in lines[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                hdrs[k.strip().lower()] = v.strip()
+        cl = int(hdrs.get("content-length", "0") or 0)
+        while len(rest) < cl:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            rest += chunk
+        return code, hdrs, rest[:cl] if cl else rest
+    finally:
+        s.close()
+
+
 def recv_until_id(c, wanted):
     events = []
     while True:
@@ -196,6 +228,13 @@ def run(port):
     assert b"Inspectable pages" in b, b
     assert f"http://127.0.0.1:{port}/json/list".encode() in b, b
     assert b"127.0.0.1:9987" not in b, b
+    if AUTH_TOKEN:
+        assert h.get("x-cdp-daemon-auth") == "on", h
+        assert b"Auth: ON" in b, b
+    else:
+        assert h.get("x-cdp-daemon-auth") == "off", h
+        assert b"Auth: OFF" in b, b
+    assert b"--token" in b and b"CDP_DAEMON_TOKEN" in b and b"Authorization: Bearer" in b, b
 
     st, _, b = http_req(port, "/json/new?url=https://new.example/", method="PUT")
     assert st == 200, (st, b)
@@ -314,6 +353,202 @@ def run(port):
             raise AssertionError("should be rejected: " + bad)
         except ConnectionError as e:
             assert " 404 " in str(e) + " ", (bad, e)
+
+
+    # ---------- 安全门禁（HTTP + WS）：401 / 403 / 421 / 重复头 / 非法端口 ----------
+    if AUTH_TOKEN:
+        # 无 Authorization -> 401，且 GET / 的 401 响应体也提示 auth 开启及传参位置
+        code, hdrs, body401 = raw_http(port, (
+            f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ).encode())
+        assert code == 401 and "bearer" in hdrs.get("www-authenticate", "").lower(), (code, hdrs)
+        assert hdrs.get("x-cdp-daemon-auth") == "on", hdrs
+        assert b"auth is ON" in body401 and b"Authorization: Bearer" in body401 and b"--token" in body401, body401
+        # 错误 token -> 401
+        code, _, _ = raw_http(port, (
+            f"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            "Authorization: Bearer wrong-token\r\nConnection: close\r\n\r\n"
+        ).encode())
+        assert code == 401, code
+        # 带 Origin -> 403（即使 token 正确）
+        code, _, _ = raw_http(port, (
+            f"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer {AUTH_TOKEN}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n"
+        ).encode())
+        assert code == 403, code
+        # 默认 0.0.0.0 模式下合法非回环 Host -> 200 且改写 webSocketDebuggerUrl
+        code, _, b_lan = raw_http(port, (
+            f"GET /json/version HTTP/1.1\r\nHost: 192.168.1.50:{port}\r\n"
+            f"Authorization: Bearer {AUTH_TOKEN}\r\nConnection: close\r\n\r\n"
+        ).encode())
+        assert code == 200 and f"ws://192.168.1.50:{port}{WS_PATH}".encode() in b_lan, (code, b_lan)
+        # IPv6 回环越界端口 [::1]:99999 -> 421
+        code, _, _ = raw_http(port, (
+            f"GET /json/version HTTP/1.1\r\nHost: [::1]:99999\r\n"
+            f"Authorization: Bearer {AUTH_TOKEN}\r\nConnection: close\r\n\r\n"
+        ).encode())
+        assert code == 421, code
+        # IPv6 合法回环 [::1]:<port> -> 200
+        code, _, _ = raw_http(port, (
+            f"GET /json/version HTTP/1.1\r\nHost: [::1]:{port}\r\n"
+            f"Authorization: Bearer {AUTH_TOKEN}\r\nConnection: close\r\n\r\n"
+        ).encode())
+        assert code == 200, code
+        # 重复 Host 头 -> 421
+        code, _, _ = raw_http(port, (
+            f"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer {AUTH_TOKEN}\r\nConnection: close\r\n\r\n"
+        ).encode())
+        assert code == 421, code
+        # 重复 Authorization 头 -> 401
+        code, _, _ = raw_http(port, (
+            f"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer {AUTH_TOKEN}\r\nAuthorization: Bearer {AUTH_TOKEN}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode())
+        assert code == 401, code
+        # WS 握手安全门禁：Origin -> 403, 无 token -> 401, 非回环 Host -> 421
+        ws_key = base64.b64encode(os.urandom(16)).decode()
+        code, _, _ = raw_http(port, (
+            f"GET {WS_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n"
+            f"Authorization: Bearer {AUTH_TOKEN}\r\nOrigin: https://evil.example\r\n\r\n"
+        ).encode())
+        assert code == 403, code
+        code, _, _ = raw_http(port, (
+            f"GET {WS_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        ).encode())
+        assert code == 401, code
+        code, _, _ = raw_http(port, (
+            f"GET {WS_PATH} HTTP/1.1\r\nHost: [::1]:99999\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n"
+            f"Authorization: Bearer {AUTH_TOKEN}\r\n\r\n"
+        ).encode())
+        assert code == 421, code
+
+    # ---------- HTTP body 限制（413 / 400）与 chunked 请求体转发 ----------
+    code, _, _ = raw_http(port, (
+        f"POST /json/echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+        f"Authorization: Bearer {AUTH_TOKEN}\r\nContent-Length: 70000000\r\nConnection: close\r\n\r\n"
+    ).encode())
+    assert code == 413, code
+    code, _, _ = raw_http(port, (
+        f"POST /json/echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+        f"Authorization: Bearer {AUTH_TOKEN}\r\nContent-Length: 3\r\nContent-Length: 3\r\n"
+        "Connection: close\r\n\r\nabc"
+    ).encode())
+    assert code == 400, code
+    # Chunked 请求体
+    s_ch = socket.create_connection(("127.0.0.1", port), timeout=5)
+    s_ch.settimeout(5)
+    try:
+        s_ch.sendall((
+            f"POST /json/echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer {AUTH_TOKEN}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+        ).encode())
+        raw_resp = b""
+        while True:
+            ch = s_ch.recv(4096)
+            if not ch:
+                break
+            raw_resp += ch
+        _, _, ch_body = raw_resp.partition(b"\r\n\r\n")
+        echo_obj = json.loads(ch_body.decode("utf-8"))
+        assert echo_obj["body"] == "hello world" and echo_obj["len"] == 11, echo_obj
+    finally:
+        s_ch.close()
+
+    # ---------- Browser.close 本地拦截（含无 id 绕过防护）与深层 JSON ----------
+    c.send_text({"id": 500, "method": "Mock.resetStats"})
+    recv_until_id(c, 500)
+    c.send_text({"id": 501, "method": "Browser.close"})
+    r, _ = recv_until_id(c, 501)
+    assert r == {"id": 501, "result": {}}, r
+    # 发送不带 id 的 Browser.close，不得绕过拦截
+    c.send_text({"method": "Browser.close"})
+    c.send_text({"id": 502, "method": "Mock.getState"})
+    r, _ = recv_until_id(c, 502)
+    assert r["result"]["browser_close_count"] == 0, r
+
+    # 深层嵌套 JSON（>250 层，验证 C++ JSON 深度放宽）
+    c.send_text({"id": 503, "method": "Mock.echoDeep", "params": {"depth": 260}})
+    r, _ = recv_until_id(c, 503)
+    node = r["result"]
+    for _ in range(260):
+        node = node["n"]
+    assert node == {"leaf": "ok"}, node
+
+    # ---------- 断开自动清理 BrowserContext & Session（含在途响应竞态） ----------
+    cc = WSClient("127.0.0.1", port, WS_PATH)
+    cc.send_text({"id": 1, "method": "Target.createBrowserContext"})
+    r, _ = recv_until_id(cc, 1)
+    cid1 = r["result"]["browserContextId"]
+    cc.send_text({"id": 2, "method": "Target.attachToTarget",
+                  "params": {"targetId": "T1", "flatten": True}})
+    r, _ = recv_until_id(cc, 2)
+    sid1 = r["result"]["sessionId"]
+    cc.close()
+    time.sleep(0.3)
+    c.send_text({"id": 510, "method": "Mock.getState"})
+    st_r, _ = recv_until_id(c, 510)
+    assert cid1 not in st_r["result"]["contexts"], st_r
+    assert sid1 not in st_r["result"]["sessions"], st_r
+
+    # 在途 createBrowserContext & attachToTarget 期间客户端立即断开 -> 孤儿资源自动清理
+    cc_race = WSClient("127.0.0.1", port, WS_PATH)
+    cc_race.send_text({"id": 1, "method": "Target.createBrowserContext", "params": {"delay_ms": 250}})
+    cc_race.send_text({"id": 2, "method": "Target.attachToTarget",
+                       "params": {"targetId": "T1", "flatten": True, "delay_ms": 250}})
+    time.sleep(0.05)
+    cc_race.close()
+    time.sleep(0.6)
+    c.send_text({"id": 511, "method": "Mock.getState"})
+    st_r, _ = recv_until_id(c, 511)
+    assert len(st_r["result"]["contexts"]) == 0, st_r
+    # 确认之前的 sid 之外没有新增孤儿 session
+    assert all(s == sid for s in st_r["result"]["sessions"]), st_r
+
+    # ---------- 多 browser 客户端并发 Target.setAutoAttach 隔离与断开清理 ----------
+    ca = WSClient("127.0.0.1", port, WS_PATH)
+    cb = WSClient("127.0.0.1", port, WS_PATH)
+    ca.send_text({"id": 1, "method": "Target.setAutoAttach",
+                  "params": {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True}})
+    recv_until_id(ca, 1)
+    ca.send_text({"id": 2, "method": "Mock.triggerAutoAttach"})
+    r_auto, evs_a = recv_until_id(ca, 2)
+    auto_sid = r_auto["result"]["sessionId"]
+    assert any(e.get("method") == "Target.attachedToTarget"
+               and (e.get("params") or {}).get("sessionId") == auto_sid for e in evs_a), evs_a
+    assert any(e.get("method") == "Runtime.consoleAPICalled"
+               and e.get("sessionId") == auto_sid for e in evs_a), evs_a
+    # cb 不应收到属于 ca 的 auto-attach 事件
+    cb.send_text({"id": 9, "method": "Browser.getVersion"})
+    r_b, evs_b = recv_until_id(cb, 9)
+    assert r_b["result"]["product"] == "MockEdge/1.0", r_b
+    assert not any(e.get("sessionId") == auto_sid for e in evs_b), evs_b
+    ca.close()
+    cb.close()
+    time.sleep(0.3)
+    c.send_text({"id": 512, "method": "Mock.getState"})
+    st_r, _ = recv_until_id(c, 512)
+    assert auto_sid not in st_r["result"]["sessions"], st_r
+
+    # ---------- WS 协议错误：未知 opcode -> 1002，超限帧头(>128MB) -> 1009 ----------
+    c_bad_op = WSClient("127.0.0.1", port, WS_PATH)
+    c_bad_op.send_frame(0x3, b"bad")
+    op, payload = c_bad_op.recv()
+    assert op == 0x8 and len(payload) >= 2 and struct.unpack(">H", payload[:2])[0] == 1002, (op, payload)
+    c_bad_op.close()
+
+    c_big_hdr = WSClient("127.0.0.1", port, WS_PATH)
+    # 仅发声称长度 128MB+1 的帧头，不实际发 128MB 载荷，服务端应立即返回 close 1009
+    oversize_hdr = bytes([0x81, 0x80 | 127]) + struct.pack(">Q", 128 * 1024 * 1024 + 1) + b"\x00\x00\x00\x00"
+    c_big_hdr.s.sendall(oversize_hdr)
+    op, payload = c_big_hdr.recv()
+    assert op == 0x8 and len(payload) >= 2 and struct.unpack(">H", payload[:2])[0] == 1009, (op, payload)
+    c_big_hdr.close()
 
     # 上游断开 → daemon 退出，永不重连
     c.send_text({"id": 99, "method": "Mock.closeUpstream"})

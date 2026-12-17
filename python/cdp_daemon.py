@@ -57,10 +57,17 @@ from urllib.parse import unquote, urlparse
 for _k in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
     os.environ.pop(_k, None)
 
-DEFAULT_PORT_FILE = os.path.join(
-    os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
-    "Microsoft", "Edge", "User Data", "DevToolsActivePort",
-)
+def _default_port_file():
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("USERPROFILE") or os.path.expanduser("~")
+        return os.path.join(base, "Microsoft", "Edge", "User Data", "DevToolsActivePort")
+    if sys.platform == "darwin":
+        return os.path.join(os.path.expanduser("~"), "Library", "Application Support",
+                            "Microsoft Edge", "DevToolsActivePort")
+    return os.path.join(os.path.expanduser("~"), ".config", "microsoft-edge", "DevToolsActivePort")
+
+
+DEFAULT_PORT_FILE = _default_port_file()
 
 
 def _log(msg, stream=None):
@@ -104,10 +111,12 @@ def _parse_config(argv=None):
         prog="cdp_daemon.py",
         description="把已授权的 Edge/Chrome 调试 WebSocket 原样暴露为标准 CDP 接口（仅回环 + Bearer Token，从不重连）",
     )
+    p.add_argument("--host", default=None,
+                   help="监听地址（默认 0.0.0.0 或 CDP_DAEMON_HOST）")
     p.add_argument("--port", type=int, default=None,
-                   help="监听端口（默认 9411 或 CDP_DAEMON_PORT；始终仅绑定 127.0.0.1）")
+                   help="监听端口（默认 9411 或 CDP_DAEMON_PORT）")
     p.add_argument("--token", default=None,
-                   help="Bearer 鉴权令牌（默认随机生成 256-bit hex；覆盖 CDP_DAEMON_TOKEN）")
+                   help="Bearer 鉴权令牌（默认不开启鉴权；显式指定或设 CDP_DAEMON_TOKEN 时开启）")
     p.add_argument("--log", default=None,
                    help="仅记录元数据的 JSONL 审计日志文件路径（覆盖 CDP_DAEMON_LOG）")
     p.add_argument("--no-focus", action="store_true",
@@ -117,15 +126,15 @@ def _parse_config(argv=None):
     if not (1 <= port <= 65535):
         p.error(f"无效端口: {port}")
     token = args.token.strip() if args.token is not None else (os.environ.get("CDP_DAEMON_TOKEN", "").strip())
-    if not token:
-        token = os.urandom(32).hex()  # 256-bit random Bearer token
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) > 0x7e for ch in token):
+    if token and any(ch.isspace() or ord(ch) < 0x20 or ord(ch) > 0x7e for ch in token):
         p.error("无效 token：只能包含可见 ASCII 字符且不能含空白")
     log_path = args.log if args.log is not None else os.environ.get("CDP_DAEMON_LOG", "")
     log_path = log_path.strip() or None
     no_focus = bool(args.no_focus) or _env_truthy(os.environ.get("CDP_DAEMON_NO_FOCUS"))
+    host = (args.host if args.host is not None else os.environ.get("CDP_DAEMON_HOST", "0.0.0.0")).strip() or "0.0.0.0"
     return {
         "port_file": os.environ.get("CDP_DEVTOOLS_PORT_FILE", DEFAULT_PORT_FILE),
+        "host": host,
         "port": port,
         "token": token,
         "log": log_path,
@@ -135,7 +144,7 @@ def _parse_config(argv=None):
 
 
 PORT_FILE = DEFAULT_PORT_FILE
-LISTEN_HOST = "127.0.0.1"
+LISTEN_HOST = "0.0.0.0"
 LISTEN_PORT = 9411
 BROWSER_PORT = 0
 BROWSER_WS_PATH = ""
@@ -150,6 +159,7 @@ upstream = None
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_WS_FRAME = 128 * 1024 * 1024
 MAX_WS_MESSAGE = 128 * 1024 * 1024
+MAX_HTTP_BODY = 64 * 1024 * 1024
 
 
 def _utc_iso():
@@ -175,6 +185,49 @@ def _path_only(target):
     return (target or "").split("?", 1)[0].split("#", 1)[0]
 
 
+def _valid_port_str(port_s):
+    if not port_s or not port_s.isascii() or not port_s.isdigit():
+        return False
+    try:
+        return 1 <= int(port_s) <= 65535
+    except ValueError:
+        return False
+
+
+def _is_loopback_listen():
+    return LISTEN_HOST.strip().lower() in ("127.0.0.1", "localhost", "::1")
+
+
+def _is_valid_host_header(value):
+    if not value:
+        return False
+    h = value.strip()
+    if not h or any(ch.isspace() or ord(ch) < 0x21 or ord(ch) > 0x7e for ch in h):
+        return False
+    if h.startswith("["):
+        end = h.find("]")
+        if end < 1:
+            return False
+        rest = h[end + 1:]
+        if rest:
+            if not rest.startswith(":") or not _valid_port_str(rest[1:]):
+                return False
+        return True
+    if h.count(":") > 1:
+        return False
+    if ":" in h:
+        name, port_s = h.rsplit(":", 1)
+        if not name or not _valid_port_str(port_s):
+            return False
+    return True
+
+
+def _is_allowed_host(value):
+    if _is_loopback_listen():
+        return _is_loopback_host(value)
+    return _is_valid_host_header(value)
+
+
 def _is_loopback_host(value):
     """Host 头必须是回环地址（可带端口）：127.0.0.1 / localhost / [::1]。"""
     if not value:
@@ -188,19 +241,14 @@ def _is_loopback_host(value):
             return False
         name, rest = h[1:end], h[end + 1:]
         if rest:
-            if not rest.startswith(":") or not rest[1:].isdigit():
+            if not rest.startswith(":") or not _valid_port_str(rest[1:]):
                 return False
         return name == "::1"
     if h.count(":") > 1:
         return False
     if ":" in h:
         name, port_s = h.rsplit(":", 1)
-        if not port_s.isdigit():
-            return False
-        try:
-            if not (1 <= int(port_s) <= 65535):
-                return False
-        except ValueError:
+        if not _valid_port_str(port_s):
             return False
     else:
         name = h
@@ -215,6 +263,27 @@ def _bearer_ok(header_value):
         return False
     # compare_digest(str, str) rejects non-ASCII strings; always compare bytes.
     return hmac.compare_digest(parts[1].strip().encode("utf-8"), AUTH_TOKEN.encode("utf-8"))
+
+
+def _xor_mask(data, mask):
+    """零依赖块级大整数 XOR 掩码，避免 128 MB 载荷下逐字节循环卡顿。"""
+    n = len(data)
+    if not n:
+        return b""
+    out = bytearray(n)
+    chunk_size = 65536  # 4 的倍数
+    full_mask_int = int.from_bytes(mask * (chunk_size // 4), "big")
+    mv = memoryview(data)
+    for off in range(0, n, chunk_size):
+        chunk = mv[off:off + chunk_size]
+        clen = len(chunk)
+        if clen == chunk_size:
+            x = int.from_bytes(chunk, "big") ^ full_mask_int
+        else:
+            m = (mask * ((clen + 3) // 4))[:clen]
+            x = int.from_bytes(chunk, "big") ^ int.from_bytes(m, "big")
+        out[off:off + clen] = x.to_bytes(clen, "big")
+    return bytes(out)
 
 
 def _ws_try_pop_frame(buf):
@@ -251,7 +320,7 @@ def _ws_try_pop_frame(buf):
         return None
     payload = bytes(buf[idx:idx + n])
     if mask is not None:
-        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        payload = _xor_mask(payload, mask)
     del buf[:idx + n]
     return fin, opcode, payload
 
@@ -295,7 +364,7 @@ class WS:
             if sep and name.strip().lower() == b"sec-websocket-accept":
                 got_accept = value.strip().decode("utf-8", "replace")
                 break
-        if got_accept.lower() != expected_accept.lower():
+        if got_accept != expected_accept:
             raise ConnectionError("握手失败: bad Sec-WebSocket-Accept")
         # 握手完成后取消读超时：连接可能长时间空闲，不能因 idle 被 drop
         self.s.settimeout(None)
@@ -310,7 +379,7 @@ class WS:
             head += bytes([0x80 | 126]) + struct.pack(">H", n)
         else:
             head += bytes([0x80 | 127]) + struct.pack(">Q", n)
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        masked = _xor_mask(data, mask)
         with self.wlock:
             self.s.sendall(head + mask + masked)
 
@@ -349,8 +418,10 @@ class WS:
                     total += len(payload)
                     if total > MAX_WS_MESSAGE:
                         raise ConnectionError("ws message too large")
-                if fin:
-                    return b"".join(parts).decode("utf-8", "replace")
+                    if fin:
+                        return b"".join(parts).decode("utf-8", "replace")
+                else:
+                    raise ConnectionError(f"unsupported ws opcode: {opcode}")
             if deadline is None:
                 chunk = self.s.recv(65536)
             else:
@@ -474,6 +545,7 @@ class Upstream:
         self.pending = {}
         self.clients = set()
         self.browser_clients = set()
+        self.auto_attach_clients = set()
         self.session_owner = {}
         self.closed = False
         threading.Thread(target=self._reader_loop, daemon=True).start()
@@ -558,17 +630,18 @@ class Upstream:
                 self._register_session(main_session, conn)
 
     def cleanup_client(self, conn):
-        if conn.closed:
-            return
-        conn.closed = True
         with self.lock:
+            if conn.closed:
+                return
+            conn.closed = True
             self.clients.discard(conn)
             self.browser_clients.discard(conn)
+            self.auto_attach_clients.discard(conn)
             for iid, p in list(self.pending.items()):
                 if p.get("conn") is not conn:
                     continue
-                if p.get("method") == "Target.createBrowserContext":
-                    # 响应可能马上到达；保留条目，收到 response 后再清理新建的 context。
+                if p.get("method") in ("Target.createBrowserContext", "Target.attachToTarget"):
+                    # 响应可能马上到达；保留条目，收到 response 后再清理孤儿 context/session。
                     p["conn"] = None
                 else:
                     self.pending.pop(iid, None)
@@ -578,6 +651,8 @@ class Upstream:
             conn.owned.clear()
             contexts = list(conn.contexts)
             conn.contexts.clear()
+        # 在返回关闭底层 fd 前，通过 wlock 屏障确保并发 send_text 全部结束
+        conn.wsconn.close(1000)
         if not self.closed:
             for sid in owned:
                 self.send_fire("Target.detachFromTarget", {"sessionId": sid})
@@ -612,28 +687,42 @@ class Upstream:
                 return
             conn = p["conn"]
             if conn is None or conn.closed:
-                # 客户端在 createBrowserContext 响应返回前断开：补发 dispose，避免遗留 context。
+                # 客户端在响应返回前断开：补发清理，避免遗留 context 或 session。
                 if p.get("method") == "Target.createBrowserContext":
                     self._dispose_orphan_context(msg)
+                elif p.get("method") == "Target.attachToTarget":
+                    self._detach_orphan_session(msg)
                 return
             out = dict(msg)
             out["id"] = p["orig_id"]
             if p.get("wrapped_main") and out.get("sessionId") == p["wrapped_main"]:
                 out.pop("sessionId", None)
+            orphan_sid = None
+            orphan_cid = None
             if not msg.get("error"):
                 result = out.get("result")
                 if isinstance(result, dict):
                     rsid = result.get("sessionId")
-                    if isinstance(rsid, str):
+                    if isinstance(rsid, str) and rsid:
                         with self.lock:
-                            self._register_session(rsid, conn)
+                            if not conn.closed:
+                                self._register_session(rsid, conn)
+                            else:
+                                orphan_sid = rsid
                     if p.get("method") == "Target.createBrowserContext":
                         cid = result.get("browserContextId")
                         if isinstance(cid, str) and cid:
                             with self.lock:
                                 if not conn.closed:
                                     conn.contexts.add(cid)
-            conn.send_json(out)
+                                else:
+                                    orphan_cid = cid
+            if orphan_sid:
+                self.send_fire("Target.detachFromTarget", {"sessionId": orphan_sid})
+            if orphan_cid:
+                self.send_fire("Target.disposeBrowserContext", {"browserContextId": orphan_cid})
+            if not conn.closed:
+                conn.send_json(out)
             return
 
         # 事件（无 id）
@@ -665,18 +754,27 @@ class Upstream:
             return
 
         # 浏览器顶层事件（无 sessionId）
+        target_owner = None
         with self.lock:
             if method == "Target.attachedToTarget":
                 child = params.get("sessionId")
-                if isinstance(child, str) and len(self.browser_clients) == 1:
-                    self._register_session(child, next(iter(self.browser_clients)))
+                if isinstance(child, str) and child:
+                    if len(self.auto_attach_clients) == 1:
+                        target_owner = next(iter(self.auto_attach_clients))
+                        self._register_session(child, target_owner)
+                    elif len(self.browser_clients) == 1:
+                        target_owner = next(iter(self.browser_clients))
+                        self._register_session(child, target_owner)
             elif method == "Target.detachedFromTarget":
                 child = params.get("sessionId")
                 if isinstance(child, str):
                     oc = self.session_owner.pop(child, None)
                     if oc is not None:
                         oc.owned.discard(child)
-        self._broadcast_browser(msg)
+        if target_owner is not None and len(self.browser_clients) > 1:
+            target_owner.send_json(msg)
+        else:
+            self._broadcast_browser(msg)
 
     def _dispose_orphan_context(self, msg):
         if msg.get("error"):
@@ -688,6 +786,16 @@ class Upstream:
         if isinstance(cid, str) and cid:
             self.send_fire("Target.disposeBrowserContext", {"browserContextId": cid})
 
+    def _detach_orphan_session(self, msg):
+        if msg.get("error"):
+            return
+        result = msg.get("result")
+        if not isinstance(result, dict):
+            return
+        sid = result.get("sessionId")
+        if isinstance(sid, str) and sid:
+            self.send_fire("Target.detachFromTarget", {"sessionId": sid})
+
     def handle_client_text(self, conn, raw):
         if conn.closed or self.closed:
             return
@@ -697,10 +805,7 @@ class Upstream:
             return
         if not isinstance(msg, dict):
             return
-        if msg.get("id") is None:
-            # CDP 客户端不会发事件；原样透传（保持透明）
-            self._write_ws(raw)
-            return
+        has_id = msg.get("id") is not None
         method = msg.get("method") if isinstance(msg.get("method"), str) else ""
         orig_id = msg.get("id")
         orig_sid = msg.get("sessionId")
@@ -709,16 +814,18 @@ class Upstream:
         def local_reply(reason):
             _audit("cdp_blocked", remote=conn.remote, kind=conn.kind,
                    method=method, reason=reason)
+            if not has_id:
+                return
             resp = {"id": orig_id, "result": {}}
             if orig_sid is not None:
                 resp["sessionId"] = orig_sid
             conn.send_json(resp)
 
-        # 防误操作：脚本退出时常用 Browser.close，本地吞掉，绝不转发给日常浏览器。
+        # 防误操作：脚本退出时常用 Browser.close，本地吞掉，绝不转发给日常浏览器（含无 id 消息）。
         if method == "Browser.close":
             local_reply("browser_close")
             return
-        # 防打扰：--no-focus 屏蔽抢焦点命令。
+        # 防打扰：--no-focus 屏蔽抢焦点命令（含无 id 消息）。
         if NO_FOCUS and method in ("Target.activateTarget", "Page.bringToFront"):
             local_reply("no_focus")
             return
@@ -732,6 +839,15 @@ class Upstream:
             out["params"] = new_params
             _audit("cdp_rewrite", remote=conn.remote, kind=conn.kind,
                    method=method, param="background")
+        # 追踪 browser 级客户端的 Target.setAutoAttach 状态，便于多客户端并发时归属子 session。
+        if conn.kind == "browser" and orig_sid is None and method == "Target.setAutoAttach":
+            params = out.get("params")
+            if isinstance(params, dict):
+                with self.lock:
+                    if params.get("autoAttach") is True:
+                        self.auto_attach_clients.add(conn)
+                    elif params.get("autoAttach") is False:
+                        self.auto_attach_clients.discard(conn)
         # 客户端主动销毁 context 时从待清理集合移除；断开时只清理它自己创建的 context。
         if method == "Target.disposeBrowserContext":
             params = out.get("params")
@@ -740,6 +856,11 @@ class Upstream:
                 if isinstance(cid, str):
                     with self.lock:
                         conn.contexts.discard(cid)
+        if not has_id:
+            if conn.kind == "page" and out.get("sessionId") is None:
+                out["sessionId"] = conn.main_session
+            self._write_ws(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
+            return
         with self.lock:
             self.next_id += 1
             iid = self.next_id
@@ -753,13 +874,53 @@ class Upstream:
         self._write_ws(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
 
 
+def _inject_root_auth_banner(body_bytes, resp_headers):
+    """在 GET / 响应中注入当前鉴权开关状态以及鉴权配置/传参位置提示。"""
+    if AUTH_TOKEN:
+        plain = ("[edge-cdp-daemon] Auth: ON. Configured via --token <key> or env "
+                 "CDP_DAEMON_TOKEN; clients pass header: Authorization: Bearer <key>")
+        html_msg = ("[edge-cdp-daemon] Auth: ON. Configured via --token &lt;key&gt; or env "
+                    "CDP_DAEMON_TOKEN; clients pass header: Authorization: Bearer &lt;key&gt;")
+    else:
+        plain = ("[edge-cdp-daemon] Auth: OFF (open mode). Enable via --token <key> or env "
+                 "CDP_DAEMON_TOKEN; clients pass header: Authorization: Bearer <key>")
+        html_msg = ("[edge-cdp-daemon] Auth: OFF (open mode). Enable via --token &lt;key&gt; or env "
+                    "CDP_DAEMON_TOKEN; clients pass header: Authorization: Bearer &lt;key&gt;")
+    ctype = ""
+    for k, v in resp_headers:
+        if k.lower() == "content-type":
+            ctype = v.lower()
+            break
+    if "html" in ctype or b"<html" in body_bytes.lower() or b"<body" in body_bytes.lower():
+        div = (
+            '<div id="cdp-daemon-auth" style="padding:8px 12px;margin:0 0 12px 0;'
+            'background:#f4f4f5;border:1px solid #d4d4d8;font-family:monospace;font-size:13px;">'
+            + html_msg + "</div>"
+        ).encode("utf-8")
+        low = body_bytes.lower()
+        idx = low.find(b"<body")
+        if idx >= 0:
+            gt = body_bytes.find(b">", idx)
+            if gt >= 0:
+                return body_bytes[:gt + 1] + div + body_bytes[gt + 1:]
+        return div + body_bytes
+    return (plain + "\n").encode("utf-8") + body_bytes
+
+
 class QuietHTTPServer(ThreadingHTTPServer):
     """短连接客户端提前断开（RST/管道关闭）属正常现象，吞掉这类 traceback 噪音。"""
+
+    allow_reuse_address = (sys.platform != "win32")
 
     def server_bind(self):
         # HTTPServer.server_bind() calls socket.getfqdn(), which needs the "idna"
         # codec; PyInstaller onefile builds do not ship that codec, so binding
         # fails with LookupError. server_name is only informational here.
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
         socketserver.TCPServer.server_bind(self)
         host, port = self.server_address[:2]
         self.server_name = host
@@ -819,24 +980,85 @@ class Handler(BaseHTTPRequestHandler):
                         reason="origin_header")
             return False
         hosts = self.headers.get_all("Host") or []
-        if len(hosts) != 1 or not _is_loopback_host(hosts[0]):
-            self._plain(421, "misdirected request: Host must be a loopback address",
-                        reason="non_loopback_host")
+        if len(hosts) != 1 or not _is_allowed_host(hosts[0]):
+            msg = ("misdirected request: Host must be a loopback address"
+                   if _is_loopback_listen() else "misdirected request: invalid Host header")
+            self._plain(421, msg, reason="invalid_host")
             return False
-        auths = self.headers.get_all("Authorization") or []
-        if len(auths) != 1 or not _bearer_ok(auths[0]):
-            self._plain(401, "unauthorized: Bearer token required",
-                        extra_headers={"WWW-Authenticate": "Bearer"}, reason="unauthorized")
-            return False
+        if AUTH_TOKEN:
+            auths = self.headers.get_all("Authorization") or []
+            if len(auths) != 1 or not _bearer_ok(auths[0]):
+                self._plain(
+                    401,
+                    'unauthorized: auth is ON; pass header "Authorization: Bearer <token>" '
+                    "(configured via --token or CDP_DAEMON_TOKEN)",
+                    extra_headers={"WWW-Authenticate": "Bearer", "X-CDP-Daemon-Auth": "on"},
+                    reason="unauthorized",
+                )
+                return False
         return True
+
+    def _read_chunked_body(self):
+        chunks = []
+        total = 0
+        while True:
+            line = self.rfile.readline(65536)
+            if not line:
+                raise ValueError("unexpected EOF in chunked body")
+            size_s = line.split(b";", 1)[0].strip()
+            size = int(size_s, 16)
+            if size < 0:
+                raise ValueError("negative chunk size")
+            if size == 0:
+                while True:
+                    trailer = self.rfile.readline(65536)
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                break
+            total += size
+            if total > MAX_HTTP_BODY:
+                raise OverflowError("request body too large")
+            data = self.rfile.read(size)
+            if len(data) < size:
+                raise ValueError("truncated chunk")
+            chunks.append(data)
+            self.rfile.read(2)  # trailing CRLF
+        return b"".join(chunks)
 
     def _proxy_http(self):
         """透明代理到浏览器调试 HTTP 端口；仅把响应里的 WebSocket/调试 URL 改写到本机地址。"""
-        try:
-            length = int(self.headers.get("Content-Length", "0") or 0)
-        except ValueError:
-            length = 0
-        body = self.rfile.read(length) if length > 0 else None
+        req_path = _path_only(self.path)
+        if NO_FOCUS and req_path.startswith("/json/activate/"):
+            _audit("cdp_blocked", remote=self.client_address[0], kind="http",
+                   method="Target.activateTarget", reason="no_focus")
+            self._plain(200, "Target activated", reason="no_focus")
+            return
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        body = None
+        if "chunked" in te:
+            try:
+                body = self._read_chunked_body()
+            except OverflowError:
+                self._plain(413, "payload too large", reason="payload_too_large")
+                return
+            except ValueError:
+                self._plain(400, "invalid chunked body", reason="bad_request")
+                return
+        else:
+            cls = self.headers.get_all("Content-Length") or []
+            if len(cls) > 1:
+                self._plain(400, "duplicate Content-Length header", reason="bad_request")
+                return
+            if cls:
+                raw_cl = cls[0].strip()
+                if not raw_cl.isascii() or not raw_cl.isdigit():
+                    self._plain(400, "invalid Content-Length", reason="bad_request")
+                    return
+                length = int(raw_cl)
+                if length > MAX_HTTP_BODY:
+                    self._plain(413, "payload too large", reason="payload_too_large")
+                    return
+                body = self.rfile.read(length) if length > 0 else None
         headers = {}
         for k, v in self.headers.items():
             kl = k.lower()
@@ -868,12 +1090,17 @@ class Handler(BaseHTTPRequestHandler):
             old_b = old.encode()
             if old_b in rewritten:
                 rewritten = rewritten.replace(old_b, req_host.encode("utf-8"))
+        if self.command == "GET" and req_path == "/":
+            rewritten = _inject_root_auth_banner(rewritten, resp_headers)
         try:
             self.send_response_only(status, reason)
             for k, v in resp_headers:
-                if k.lower() in ("transfer-encoding", "content-length", "connection", "keep-alive"):
+                if k.lower() in ("transfer-encoding", "content-length", "connection", "keep-alive",
+                                 "x-cdp-daemon-auth"):
                     continue
                 self.send_header(k, v)
+            if req_path == "/":
+                self.send_header("X-CDP-Daemon-Auth", "on" if AUTH_TOKEN else "off")
             self.send_header("Content-Length", str(len(rewritten)))
             self.end_headers()
             if self.command != "HEAD":
@@ -984,6 +1211,9 @@ class Handler(BaseHTTPRequestHandler):
                         parts.clear()
                         parts_size = 0
                         upstream.handle_client_text(conn, raw)
+                else:
+                    conn.wsconn.close(1002, "protocol error")
+                    return
 
 
 def main():
@@ -991,7 +1221,7 @@ def main():
     global AUTH_TOKEN, AUDIT_LOG_PATH, AUDIT_FILE, NO_FOCUS, upstream
     cfg = _parse_config()
     PORT_FILE = cfg["port_file"]
-    LISTEN_HOST = "127.0.0.1"
+    LISTEN_HOST = cfg["host"]
     LISTEN_PORT = cfg["port"]
     CONNECT_TIMEOUT = cfg["connect_timeout"]
     AUTH_TOKEN = cfg["token"]
@@ -1022,12 +1252,15 @@ def main():
         _log_err(f"[daemon] connect failed: {type(e).__name__}: {e}")
         sys.exit(1)
 
-    _log(f"[daemon] bearer token: {AUTH_TOKEN}")
-    _audit("startup", listen=f"http://{LISTEN_HOST}:{LISTEN_PORT}", auth="bearer",
-           no_focus=NO_FOCUS)
+    if AUTH_TOKEN:
+        _log(f"[daemon] auth: ON (Bearer token configured via --token / CDP_DAEMON_TOKEN)")
+    else:
+        _log("[daemon] auth: OFF (open mode; set --token or CDP_DAEMON_TOKEN to enable Bearer auth)")
+    _audit("startup", listen=f"http://{LISTEN_HOST}:{LISTEN_PORT}",
+           auth="bearer" if AUTH_TOKEN else "none", no_focus=NO_FOCUS)
     _log(
         f"[daemon] connected (never reconnects); listening http://{LISTEN_HOST}:{LISTEN_PORT} "
-        "(loopback only, Bearer auth required)"
+        + ("(Bearer auth ON)" if AUTH_TOKEN else "(auth OFF)")
     )
     try:
         QuietHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler).serve_forever()

@@ -90,6 +90,10 @@ jobs:
           fi
           kill $(jobs -p) 2>/dev/null || true
 
+      - name: Full regression test (C++ exe)
+        shell: bash
+        run: python tests/regression_test.py --only cpp --cpp-bin dist/edge-cdp-daemon-cpp-win64.exe
+
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
