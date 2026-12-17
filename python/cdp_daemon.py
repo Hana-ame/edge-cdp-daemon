@@ -45,6 +45,7 @@ import os
 import re
 import select
 import socket
+import socketserver
 import struct
 import sys
 import threading
@@ -673,6 +674,15 @@ cdp = None
 
 class QuietHTTPServer(ThreadingHTTPServer):
     """短连接客户端提前断开（RST/管道关闭）属正常现象，吞掉这类 traceback 噪音。"""
+
+    def server_bind(self):
+        # HTTPServer.server_bind() calls socket.getfqdn(), which needs the "idna"
+        # codec; PyInstaller onefile builds do not ship that codec, so binding
+        # fails with LookupError. server_name is only informational here.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
