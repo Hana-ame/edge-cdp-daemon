@@ -1,7 +1,7 @@
 # edge-cdp-daemon
 
 复用**一条**已授权的 Edge / Chrome 调试 WebSocket，把浏览器的 CDP 接口原样暴露出来：HTTP 调试接口透明代理，WebSocket 端点就是浏览器标准的 `/devtools/browser/<uuid>` 与 `/devtools/page/<targetId>`。**接口格式与定义和浏览器完全一致，不多不少**，Playwright / Puppeteer / 任意标准 CDP 客户端可以直接连接。
-Python 与 Node 两份**零依赖单文件**实现，行为一致。
+Python、Node 与 C++ 三份**零依赖单文件**实现，行为一致。
 
 **公开、匿名**：没有 token、IP 白名单或任何鉴权，默认监听 `0.0.0.0`。
 **从不重连**：与浏览器的 WebSocket 只在启动时连接一次；上游断开时守护进程直接退出，不会重建连接（重建会再次触发 Edge 人工确认）。
@@ -40,9 +40,14 @@ python python/cdp_daemon.py
 # Node（18+，无第三方依赖）
 node node/cdp-daemon.mjs
 
+# C++（C++17，无第三方依赖；Linux/macOS 需 pthread，Windows 需 ws2_32）
+g++ -std=c++17 -O2 -pthread -o edge-cdp-daemon-cpp cpp/cdp_daemon.cpp
+./edge-cdp-daemon-cpp
+
 # 只监听本机
 python python/cdp_daemon.py --host 127.0.0.1 --port 9411
 node node/cdp-daemon.mjs --host 127.0.0.1 --port 9412
+./edge-cdp-daemon-cpp --host 127.0.0.1 --port 9413
 ```
 
 首次启动会建立 WebSocket，**此时浏览器弹一次确认，点允许**。确认之后守护进程才开始监听端口；之后进程活着就一直用这条连接。等确认默认**无限等待**（`CDP_CONNECT_TIMEOUT` 默认 `0`），放多久点都行。
@@ -105,7 +110,7 @@ ws://<daemon-host>:9411/devtools/page/<targetId>     # 与浏览器 /json/list �
 | CLI 参数 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `--host <addr>` | `CDP_DAEMON_HOST` | `0.0.0.0` | 监听地址（公开匿名；要限制本机可设 `127.0.0.1`） |
-| `--port <port>` | `CDP_DAEMON_PORT` | `9411`（Python） / `9412`（Node） | 监听端口 |
+| `--port <port>` | `CDP_DAEMON_PORT` | `9411`（Python） / `9412`（Node） / `9413`（C++） | 监听端口 |
 | — | `CDP_DEVTOOLS_PORT_FILE` | Edge 稳定版默认目录 | `DevToolsActivePort` 路径 |
 | — | `CDP_CONNECT_TIMEOUT` | `0`（永久等待） | 等待人工确认的握手超时（秒 / 毫秒）；`0`、负数、`inf`、`forever`、留空 = 不超时 |
 
@@ -117,6 +122,10 @@ ws://<daemon-host>:9411/devtools/page/<targetId>     # 与浏览器 /json/list �
 - 体积约 6.2 MB
 - 参数与环境变量和 `python python/cdp_daemon.py` 完全一致：`edge-cdp-daemon.exe --port 9411 ...`
 - 不在本地构建 exe，仅在 GitHub Actions 上编译产出
+
+### C++ 静态 exe
+
+`.github/workflows/cpp.yml` 在 `master` 推送（`cpp/**` 或工作流变更）、PR 及 Release 发布时，用 `windows-latest` 上的 MinGW-w64 `g++` 静态编译 `cpp/cdp_daemon.cpp`（`-O2 -s -static -static-libgcc -static-libstdc++`，不依赖 MinGW 运行库），输出 `edge-cdp-daemon-cpp-win64.exe`（约 1.1 MB），同样跑完整的 `tests/ws_smoke.py` 冒烟并上传 artifact；Release 时附加到 Release assets（不覆盖 `edge-cdp-daemon.exe`）。也可用 `cpp/CMakeLists.txt` 构建。
 
 ## 协议细节（踩过的坑）
 
@@ -142,9 +151,12 @@ printf '9987\n/devtools/browser/mock-uuid\n' > tests/tmp/DevToolsActivePort
 python tests/mock_cdp.py 9987 &
 CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort python python/cdp_daemon.py --port 9481 &
 CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort node node/cdp-daemon.mjs --port 9482 &
+g++ -std=c++17 -O2 -pthread -o /tmp/edge-cdp-daemon-cpp cpp/cdp_daemon.cpp
+CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort /tmp/edge-cdp-daemon-cpp --port 9483 &
 
 python tests/ws_smoke.py 9481
 python tests/ws_smoke.py 9482
+python tests/ws_smoke.py 9483
 ```
 
 ## 安全

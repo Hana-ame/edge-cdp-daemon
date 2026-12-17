@@ -1,0 +1,104 @@
+name: C++ build
+
+# Builds the zero-dependency C++ implementation as a static Windows exe with
+# MinGW-w64, runs the full mock-CDP smoke test, and (on a release) attaches
+# the exe to the GitHub Release as edge-cdp-daemon-cpp-win64.exe.
+# The canonical Python exe is still built by release.yml.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'cpp/**'
+      - '.github/workflows/cpp.yml'
+  pull_request:
+    paths:
+      - 'cpp/**'
+      - '.github/workflows/cpp.yml'
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-cpp:
+    name: C++17 (MinGW-w64 static)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python (for mock CDP test harness)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build C++ exe with MinGW-w64
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $gpp = (Get-Command g++ -ErrorAction SilentlyContinue).Source
+          if (-not $gpp) { $gpp = "C:\mingw64\bin\g++.exe" }
+          & $gpp -std=c++17 -O2 -s -static -static-libgcc -static-libstdc++ -pthread -o "dist/edge-cdp-daemon-cpp-win64.exe" cpp/cdp_daemon.cpp -lws2_32
+          if ($LASTEXITCODE -ne 0) { throw "g++ build failed" }
+
+      - name: Report size
+        shell: pwsh
+        run: |
+          $exe = Get-Item "dist/edge-cdp-daemon-cpp-win64.exe"
+          $mb = [math]::Round($exe.Length / 1MB, 2)
+          Write-Output "edge-cdp-daemon-cpp-win64.exe = $mb MB ($($exe.Length) bytes)"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- C++ (MinGW-w64 static): $mb MB ($($exe.Length) bytes)"
+          if ($exe.Length -gt 20MB) { throw "exe is larger than 20MB ($mb MB)" }
+
+      - name: Smoke test compiled exe against mock CDP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tests/tmp
+          printf '9987\n/devtools/browser/mock-uuid\n' > tests/tmp/DevToolsActivePort
+          python tests/mock_cdp.py 9987 > mock.log 2>&1 &
+          mock_ready=0
+          for _ in $(seq 1 100); do
+            if curl -fsS http://127.0.0.1:9987/json/version >/dev/null 2>&1; then mock_ready=1; break; fi
+            sleep 0.1
+          done
+          if [ "$mock_ready" != 1 ]; then echo "mock did not start"; cat mock.log || true; exit 1; fi
+          CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort ./dist/edge-cdp-daemon-cpp-win64.exe --port 9485 > exe.log 2>&1 &
+          ready=0
+          for _ in $(seq 1 150); do
+            if curl -fsS http://127.0.0.1:9485/json/version 2>/dev/null | grep -q webSocketDebuggerUrl; then ready=1; break; fi
+            sleep 0.2
+          done
+          if [ "$ready" != 1 ]; then
+            echo "=== exe.log ==="; cat exe.log || true
+            echo "=== mock.log ==="; cat mock.log || true
+            exit 1
+          fi
+          set +e
+          python tests/ws_smoke.py 9485
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "=== exe.log ==="; cat exe.log || true
+            echo "=== mock.log ==="; cat mock.log || true
+            tasklist.exe 2>/dev/null | grep -i edge-cdp-daemon || true
+            exit "$rc"
+          fi
+          kill $(jobs -p) 2>/dev/null || true
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: edge-cdp-daemon-cpp-win64
+          path: dist/edge-cdp-daemon-cpp-win64.exe
+          if-no-files-found: error
+
+      - name: Attach to GitHub Release
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.event.release.tag_name }}" "dist/edge-cdp-daemon-cpp-win64.exe" --clobber
