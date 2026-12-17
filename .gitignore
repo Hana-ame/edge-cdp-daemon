@@ -3,3 +3,6 @@ tests/tmp/
 __pycache__/
 node_modules/
 .venv/
+build/
+dist/
+*.spec
