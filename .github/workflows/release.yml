@@ -1,0 +1,67 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-exe:
+    name: windows x64 exe (PyInstaller onefile)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.8
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.8"
+
+      - name: Install PyInstaller
+        run: python -m pip install --disable-pip-version-check pyinstaller==6.11.1
+
+      - name: Build single-file exe
+        run: pyinstaller --noconfirm --clean --onefile --name edge-cdp-daemon python/cdp_daemon.py
+
+      - name: Report size (must stay under 20MB, ideally under 10MB)
+        shell: pwsh
+        run: |
+          $exe = Get-Item dist/edge-cdp-daemon.exe
+          $mb = [math]::Round($exe.Length / 1MB, 2)
+          Write-Output "edge-cdp-daemon.exe = $mb MB ($($exe.Length) bytes)"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### edge-cdp-daemon.exe: $mb MB ($($exe.Length) bytes)"
+          if ($exe.Length -gt 20MB) { throw "exe is larger than 20MB ($mb MB)" }
+
+      - name: Smoke test compiled exe against mock CDP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tests/tmp
+          printf '9987\n/devtools/browser/mock-uuid\n' > tests/tmp/DevToolsActivePort
+          python tests/mock_cdp.py 9987 > mock.log 2>&1 &
+          sleep 1
+          CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort ./dist/edge-cdp-daemon.exe --port 9485 > exe.log 2>&1 &
+          for _ in $(seq 1 150); do
+            if curl -fsS http://127.0.0.1:9485/status 2>/dev/null | grep -Eq '"ok": ?true'; then break; fi
+            sleep 0.2
+          done
+          python tests/ws_smoke.py 9485
+          kill $(jobs -p) 2>/dev/null || true
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: edge-cdp-daemon-windows-x64
+          path: dist/edge-cdp-daemon.exe
+          if-no-files-found: error
+
+      - name: Attach exe to GitHub Release
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/edge-cdp-daemon.exe --clobber
