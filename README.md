@@ -74,23 +74,24 @@ curl -H "Authorization: Bearer your-secret" "http://<HOST_IP>:9411/status"
 
 | 路径 | 说明 |
 | --- | --- |
-| `GET /status` | 连接状态 + 当前标签 targetId + 所有页面（不阻塞） |
-| `GET /targets` | 列出所有 page target（id / title / url） |
-| `GET /use?target=<id>` | 切换后续命令作用的标签页 |
+| `GET /` | **所有入口说明**：返回 JSON，列出 WebSocket 转发端点（含当前 `url`）、发现端点以及下面全部 HTTP 接口（方法 / 路径 / 参数 / 说明）；不阻塞等待浏览器确认，借用期间也可用 |
+| `GET /status` | 连接状态 + 当前标签 targetId + 所有页面 + `borrowed`（是否被 WS 客户端独占）（不阻塞） |
+| `GET /targets` | 列出所有 page target（id / type / title / url / attached）；加 `?all=1` 列出所有 target（含非 page） |
+| `GET /use?target=<id>` | 切换后续命令作用的标签页，返回 sessionId |
+| `GET /session` | 返回当前 sessionId 与 targetId（`?target=<id>` 先切换） |
 | `GET /open?url=<url>&shot=<file>` | 新开标签 → 导航 → 等加载完成（可选截图） |
 | `GET /nav?url=<url>&shot=<file>` | 当前标签导航（可选截图） |
 | `GET /js?expr=<code>[&timeout=<sec>]` | 在当前标签执行 JS，`returnByValue` + `awaitPromise`；默认超时 20 秒（`CDP_JS_TIMEOUT`），超时返回 504 且**不会断开 WebSocket** |
 | `POST /js`（JSON） | 请求体 `{"expr":"...", "timeout":20, "awaitPromise":true}`，适合较长表达式，避免 GET 查询串过长触发 431 |
 | `GET /shot?path=<file>` | 当前标签截图（PNG） |
 | `GET /cookies` | 浏览器级 cookie 统计（总数 / 域名数 / Top 20 域名）；`?full=1` 返回全部 cookie 明细 |
-| `GET /targets?all=1` | 列出所有 target（含非 page，附 type / attached） |
 | `GET|POST /cdp` | **万能透传（无白名单）**：任意 CDP 方法原样转发。`POST /cdp` body `{"method":"Input.dispatchMouseEvent","params":{...},"sessionId":"<sid>"\|"target":"<id>","timeoutMs":30000}`（`timeoutMs` 毫秒，`timeout` 秒）；或 `GET /cdp?method=...&params=<json>&sessionId=<sid>&target=<id>&timeoutMs=...`。走同一条已授权 WebSocket，不触发新的 Edge 确认弹窗 |
 | `GET /quit` | 退出守护进程 |
 | `GET /json/version` | 守护进程自己提供的标准发现端点（浏览器不提供）：返回 `webSocketDebuggerUrl` 指向本端口的 WS 转发端点，供 `connectOverCDP` / `puppeteer.connect({browserURL})` 发现 |
 
 > `/cdp` 说明：除 `method` 必填外不做任何方法白名单校验，`Input.* / Target.* / Page.* / Network.* / DOM.* / Browser.* / Emulation.* / Storage.* / Fetch.*` 等全部可用；未给 `sessionId` 时命令发到浏览器级上下文。给 `target`（页面 targetId）会先 `Target.attachToTarget {flatten:true}` 拿 session 再发；`sessionId` 复用 `/use`、`/session` 返回的。成功返回 `{"ok":true,"result":<CDP 原始 result>}`，CDP 返回协议错误时 `{"ok":false,"cdpError":{"code":..,"message":..}}`。默认超时 30 秒或 `CDP_COMMAND_TIMEOUT`（取大者），可在 body 里覆盖（上限 600 秒）。因为有它，往页面里注入**受信任**输入（`Input.dispatchMouseEvent` / `Input.insertText` / `Input.dispatchKeyEvent`）不再需要另开 WebSocket（另开必弹确认框）。
 
-除 `/status` 外，其余接口在连接未就绪时最多等待 `?wait=<秒>`（默认 240）让浏览器完成确认，超时返回 503。
+除 `/`、`/status` 外，其余接口在连接未就绪时最多等待 `?wait=<秒>`（默认 240）让浏览器完成确认，超时返回 503。
 
 ## WebSocket 转发（标准 CDP 客户端直连）
 

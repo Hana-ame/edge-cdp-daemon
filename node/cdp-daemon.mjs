@@ -857,6 +857,58 @@ function readBody(req, limit = 2 * 1024 * 1024) {
   });
 }
 
+/** GET / 的入口说明（所有 HTTP 接口 + WS 转发端点一览）。 */
+function indexPayload(req) {
+  const host = req.headers.host || `${HTTP_HOST}:${HTTP_PORT}`;
+  return {
+    ok: true,
+    name: "edge-cdp-daemon",
+    description: "复用一条已授权的 Edge / Chrome 调试 WebSocket；同一端口提供 HTTP 命令接口与 WebSocket 转发端点。",
+    state: cdp.state,
+    websocket: {
+      url: `ws://${host}/`,
+      path: "任意路径均可（如 / 或 /devtools/browser/edge-cdp-daemon）",
+      mode: "独占借用：同一时刻只允许一个 WS 客户端；借用期间除 /、/status、/quit、/json/version 外的 HTTP 命令接口返回 409；客户端断开只结束借用，上游不断（不触发新的 Edge 确认）",
+      discovery: "GET /json/version 返回标准发现 JSON（含 webSocketDebuggerUrl）",
+      query: { wait: "握手前等待浏览器确认的最长秒数（默认 240；超时返回 503）" },
+      auth: "沿用 --token / --allow-ips；握手支持 Authorization: Bearer、X-CDP-Token 或 ?token=<令牌>",
+      protocol: "双向原样透传 CDP JSON-RPC 文本消息；支持 ping/pong、close、分片帧",
+    },
+    endpoints: [
+      { method: "GET", path: "/", desc: "本说明：所有入口一览（不阻塞；借用期间也可用）" },
+      { method: "GET", path: "/status", desc: "连接状态 + 当前标签 targetId + 页面列表 + borrowed + pending（不阻塞）" },
+      { method: "GET", path: "/json/version", desc: "CDP 发现端点：Browser 信息与 webSocketDebuggerUrl" },
+      { method: "GET", path: "/targets", desc: "列出 page target（id / type / title / url / attached）",
+        query: { all: "1 = 列出所有 target 类型（含非 page）" } },
+      { method: "GET", path: "/use", desc: "切换后续命令作用的标签页并返回 sessionId",
+        query: { target: "targetId；缺省沿用当前 session，没有则自动 attach 第一个 page" } },
+      { method: "GET", path: "/session", desc: "返回当前 sessionId 与 targetId",
+        query: { target: "可选：先切换到该 targetId" } },
+      { method: "GET", path: "/open", desc: "新开标签 → 导航 → 等加载完成 → 返回页面元信息",
+        query: { url: "目标 URL（默认 about:blank）", shot: "可选：截图输出文件名" } },
+      { method: "GET", path: "/nav", desc: "当前标签导航 → 等加载完成 → 返回页面元信息",
+        query: { url: "目标 URL（默认 about:blank）", shot: "可选：截图输出文件名" } },
+      { method: "GET|POST", path: "/js",
+        desc: "在当前标签执行 JS（Runtime.evaluate，returnByValue + awaitPromise）",
+        query: { expr: "JS 表达式（POST 用 JSON body：{\"expr\":..,\"timeout\":秒,\"awaitPromise\":bool}）",
+          timeout: "超时秒数（默认 CDP_JS_TIMEOUT / 20s，上限 300s）" } },
+      { method: "GET|POST", path: "/cdp",
+        desc: "万能透传：任意 CDP 方法原样转发（无白名单），走同一条已授权 WS",
+        query: { method: "CDP 方法名（必填），如 Input.dispatchMouseEvent",
+          params: "JSON 参数对象",
+          sessionId: "可选：复用 /use、/session 返回的 sessionId",
+          target: "可选：页面 targetId，自动 attach 拿 session",
+          timeoutMs: "可选：超时毫秒（POST 也可用 timeout 秒），上限 600s" } },
+      { method: "GET", path: "/shot", desc: "当前标签截图（PNG 写入文件）",
+        query: { path: "输出文件路径（默认 shot.png）" } },
+      { method: "GET", path: "/cookies", desc: "浏览器级 cookie 统计（总数 / 域名数 / Top 20 域名）",
+        query: { full: "1 = 返回全部 cookie 明细" } },
+      { method: "GET", path: "/quit", desc: "退出守护进程" },
+    ],
+    notes: "除 / 与 /status 外的接口在浏览器未就绪时最多等待 ?wait=<秒>（默认 240），超时返回 503。",
+  };
+}
+
 // 允许大的 GET expr（默认 16KB 限制太容易触发 431）；更推荐 POST /js JSON body。
 const server = http.createServer({ maxHeaderSize: 128 * 1024 }, async (req, res) => {
   const u = new URL(req.url, "http://127.0.0.1");
@@ -884,13 +936,14 @@ const server = http.createServer({ maxHeaderSize: 128 * 1024 }, async (req, res)
         return reply({ ok: false, error: "invalid JSON body" }, 400);
       }
     }
-    if (u.pathname !== "/status") {
+    if (u.pathname !== "/status" && u.pathname !== "/") {
       const ms = Number(q.wait || 240) * 1000;
       if (!(await waitReady(ms))) {
         return reply({ ok: false, state: cdp.state, error: `等待浏览器确认超时：${cdp.err}` }, 503);
       }
     }
     const p = u.pathname;
+    if (p === "/") return reply(indexPayload(req));
     if (p === "/status") {
       let pages = [];
       if (cdp.ws) {

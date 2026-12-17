@@ -138,6 +138,24 @@ def http_json(port, path, headers=None, timeout=30):
         return e.code, obj
 
 
+def http_post_json(port, path, obj, headers=None, timeout=30):
+    data = json.dumps(obj).encode("utf-8")
+    h = {"Content-Type": "application/json"}
+    if headers:
+        h.update(headers)
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=h, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode()
+        try:
+            o = json.loads(body)
+        except ValueError:
+            o = body
+        return e.code, o
+
+
 def wait_not_borrowed(port, headers=None, timeout=5.0):
     end = time.time() + timeout
     while time.time() < end:
@@ -156,6 +174,30 @@ def run(port, token=None):
     assert st == 200 and obj["ok"] and obj.get("borrowed") is False, (st, obj)
     st, ver = http_json(port, "/json/version", headers)
     assert st == 200 and ver["webSocketDebuggerUrl"].startswith(f"ws://127.0.0.1:{port}/"), (st, ver)
+
+    # GET /：入口说明，且列出的入口覆盖所有 HTTP 接口与 WS 转发端点
+    st, idx = http_json(port, "/", headers)
+    assert st == 200 and idx.get("ok") is True and idx.get("name") == "edge-cdp-daemon", (st, idx)
+    assert idx["websocket"]["url"].startswith(f"ws://127.0.0.1:{port}/"), idx.get("websocket")
+    listed = {e["path"] for e in idx["endpoints"]}
+    for must in ("/", "/status", "/json/version", "/targets", "/use", "/session", "/open",
+                 "/nav", "/js", "/cdp", "/shot", "/cookies", "/quit"):
+        assert must in listed, (must, listed)
+
+    # Python / Node 两版行为对齐的 HTTP 接口
+    st, ts = http_json(port, "/targets?all=1", headers)
+    assert st == 200 and ts["targets"] and "type" in ts["targets"][0] \
+        and "attached" in ts["targets"][0], (st, ts)
+    st, s = http_json(port, "/session", headers)
+    assert st == 200 and s.get("session") and s.get("target"), (st, s)
+    st, ck = http_json(port, "/cookies?full=1", headers)
+    assert st == 200 and isinstance(ck.get("cookies"), list) and ck.get("total") == 3, (st, ck)
+    st, r = http_json(port, "/cdp?method=Browser.getVersion", headers)
+    assert st == 200 and r.get("ok") and r["result"]["product"] == "MockEdge/1.0", (st, r)
+    st, r = http_post_json(port, "/cdp", {"method": "Browser.getVersion"}, headers)
+    assert st == 200 and r.get("ok") and r["result"]["product"] == "MockEdge/1.0", (st, r)
+    st, r = http_post_json(port, "/js", {"expr": "1"}, headers)
+    assert st == 200 and r.get("ok") and r.get("value") == 2, (st, r)
 
     # 先让守护进程建一个自己的 session（验证借出前会 detach，收回后能自动重新 attach）
     st, js = http_json(port, "/js?expr=1", headers)
@@ -208,6 +250,8 @@ def run(port, token=None):
     assert st == 200 and obj.get("borrowed") is True, (st, obj)
     st, ver = http_json(port, "/json/version", headers)
     assert st == 200, (st, ver)
+    st, idx2 = http_json(port, "/", headers)
+    assert st == 200 and idx2.get("ok") is True and idx2.get("state") == "up", (st, idx2)
     try:
         WSClient("127.0.0.1", port, ws_path, headers=headers)
         raise AssertionError("second ws client should be rejected with 409")

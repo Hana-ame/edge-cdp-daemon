@@ -730,15 +730,38 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers.get("Upgrade", "").strip().lower() == "websocket":
             return self.handle_ws()
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    def _read_json_body(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            length = 0
+        if length > 2 * 1024 * 1024:
+            raise BadRequestError("request body too large")
+        raw = self.rfile.read(length) if length > 0 else b""
+        if not raw.strip():
+            return {}
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except ValueError:
+            raise BadRequestError("invalid JSON body") from None
+
+    def _handle(self, method):
         if not self._check_access():
             return
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:
-            if u.path != "/status" and not cdp.ready.wait(timeout=float(q.get("wait", 240))):
+            body = self._read_json_body() if method == "POST" else None
+            # 文档类入口（/、/status）不阻塞等待浏览器确认
+            if u.path not in ("/status", "/") and not cdp.ready.wait(timeout=float(q.get("wait", 240))):
                 return self._reply({"ok": False, "state": cdp.state,
                                     "error": "等待浏览器确认超时：" + cdp.err}, 503)
-            res = self.route(u.path, q)
+            res = self.route(u.path, q, method, body)
             code = 404 if res.get("error") == "unknown path" else 200
             self._reply(res, code)
         except CdpBusy as e:
@@ -786,7 +809,59 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             cdp.end_borrow()
 
-    def route(self, path, q):
+    def _index(self):
+        host = self.headers.get("Host") or f"{HTTP_HOST}:{HTTP_PORT}"
+        return {
+            "ok": True,
+            "name": "edge-cdp-daemon",
+            "description": "复用一条已授权的 Edge / Chrome 调试 WebSocket；同一端口提供 HTTP 命令接口与 WebSocket 转发端点。",
+            "state": cdp.state,
+            "websocket": {
+                "url": f"ws://{host}/",
+                "path": "任意路径均可（如 / 或 /devtools/browser/edge-cdp-daemon）",
+                "mode": "独占借用：同一时刻只允许一个 WS 客户端；借用期间除 /、/status、/quit、/json/version 外的 HTTP 命令接口返回 409；客户端断开只结束借用，上游不断（不触发新的 Edge 确认）",
+                "discovery": "GET /json/version 返回标准发现 JSON（含 webSocketDebuggerUrl）",
+                "query": {"wait": "握手前等待浏览器确认的最长秒数（默认 240；超时返回 503）"},
+                "auth": "沿用 --token / --allow-ips；握手支持 Authorization: Bearer、X-CDP-Token 或 ?token=<令牌>",
+                "protocol": "双向原样透传 CDP JSON-RPC 文本消息；支持 ping/pong、close、分片帧",
+            },
+            "endpoints": [
+                {"method": "GET", "path": "/", "desc": "本说明：所有入口一览（不阻塞；借用期间也可用）"},
+                {"method": "GET", "path": "/status", "desc": "连接状态 + 当前标签 targetId + 页面列表 + borrowed（不阻塞）"},
+                {"method": "GET", "path": "/json/version", "desc": "CDP 发现端点：Browser 信息与 webSocketDebuggerUrl"},
+                {"method": "GET", "path": "/targets", "desc": "列出 page target（id / type / title / url / attached）",
+                 "query": {"all": "1 = 列出所有 target 类型（含非 page）"}},
+                {"method": "GET", "path": "/use", "desc": "切换后续命令作用的标签页并返回 sessionId",
+                 "query": {"target": "targetId；缺省沿用当前 session，没有则自动 attach 第一个 page"}},
+                {"method": "GET", "path": "/session", "desc": "返回当前 sessionId 与 targetId",
+                 "query": {"target": "可选：先切换到该 targetId"}},
+                {"method": "GET", "path": "/open", "desc": "新开标签 → 导航 → 等加载完成 → 返回页面元信息",
+                 "query": {"url": "目标 URL（默认 about:blank）", "shot": "可选：截图输出文件名"}},
+                {"method": "GET", "path": "/nav", "desc": "当前标签导航 → 等加载完成 → 返回页面元信息",
+                 "query": {"url": "目标 URL（默认 about:blank）", "shot": "可选：截图输出文件名"}},
+                {"method": "GET|POST", "path": "/js",
+                 "desc": "在当前标签执行 JS（Runtime.evaluate，returnByValue + awaitPromise）",
+                 "query": {"expr": "JS 表达式（POST 用 JSON body：{\"expr\":..,\"timeout\":秒,\"awaitPromise\":bool}）",
+                           "timeout": "超时秒数（默认 CDP_JS_TIMEOUT / 20s，上限 300s）"}},
+                {"method": "GET|POST", "path": "/cdp",
+                 "desc": "万能透传：任意 CDP 方法原样转发（无白名单），走同一条已授权 WS",
+                 "query": {"method": "CDP 方法名（必填），如 Input.dispatchMouseEvent",
+                           "params": "JSON 参数对象",
+                           "sessionId": "可选：复用 /use、/session 返回的 sessionId",
+                           "target": "可选：页面 targetId，自动 attach 拿 session",
+                           "timeoutMs": "可选：超时毫秒（POST 也可用 timeout 秒），上限 600s"}},
+                {"method": "GET", "path": "/shot", "desc": "当前标签截图（PNG 写入文件）",
+                 "query": {"path": "输出文件路径（默认 shot.png）"}},
+                {"method": "GET", "path": "/cookies", "desc": "浏览器级 cookie 统计（总数 / 域名数 / Top 20 域名）",
+                 "query": {"full": "1 = 返回全部 cookie 明细"}},
+                {"method": "GET", "path": "/quit", "desc": "退出守护进程"},
+            ],
+            "notes": "除 / 与 /status 外的接口在浏览器未就绪时最多等待 ?wait=<秒>（默认 240），超时返回 503。",
+        }
+
+    def route(self, path, q, method="GET", body=None):
+        if path == "/":
+            return self._index()
         if path == "/status":
             pages = []
             if cdp.ws is not None:
@@ -810,11 +885,17 @@ class Handler(BaseHTTPRequestHandler):
                 "webSocketDebuggerUrl": f"ws://{host}/devtools/browser/edge-cdp-daemon",
             }
         if path == "/targets":
+            ts = cdp.send("Target.getTargets")["targetInfos"]
+            if not q.get("all"):
+                ts = [t for t in ts if t["type"] == "page"]
             return {"ok": True, "targets": [
-                {"id": t["targetId"], "title": t.get("title"), "url": t.get("url")}
-                for t in cdp.send("Target.getTargets")["targetInfos"] if t["type"] == "page"]}
+                {"id": t["targetId"], "type": t.get("type"), "title": t.get("title"),
+                 "url": t.get("url"), "attached": bool(t.get("attached"))} for t in ts]}
         if path == "/use":
             return {"ok": True, "session": cdp.use(q.get("target"))}
+        if path == "/session":
+            sid = cdp.use(q.get("target"))
+            return {"ok": True, "session": sid, "target": cdp.target}
         if path in ("/open", "/nav"):
             url = q.get("url", "about:blank")
             if path == "/open":
@@ -827,22 +908,68 @@ class Handler(BaseHTTPRequestHandler):
                 meta["shot"] = cdp.shot(q["shot"])
             return {"ok": True, **meta}
         if path == "/js":
+            b = body if isinstance(body, dict) else {}
+            expr = b.get("expr") if b.get("expr") is not None else q.get("expr", "1")
+            raw_to = b.get("timeout") if b.get("timeout") is not None else q.get("timeout")
             to = JS_TIMEOUT
-            if q.get("timeout"):
+            if raw_to is not None and raw_to != "":
                 try:
-                    to = min(300.0, max(1.0, float(q["timeout"])))
-                except ValueError:
-                    raise BadRequestError("timeout 应为数字（秒）")
+                    to = min(300.0, max(1.0, float(raw_to)))
+                except (TypeError, ValueError):
+                    raise BadRequestError("timeout 应为数字（秒）") from None
+            if b.get("awaitPromise") is not None:
+                await_promise = bool(b.get("awaitPromise"))
+            else:
+                await_promise = q.get("await", "1") != "0"
+            t0 = time.time()
             r = cdp.with_session(lambda s: cdp.send(
                 "Runtime.evaluate",
-                {"expression": q.get("expr", "1"), "returnByValue": True,
-                 "awaitPromise": True}, session=s, timeout=to))["result"]
+                {"expression": expr, "returnByValue": True,
+                 "awaitPromise": await_promise}, session=s, timeout=to))["result"]
             return {"ok": True, "value": r.get("value"), "type": r.get("type"),
-                    "desc": r.get("description")}
+                    "desc": r.get("description"),
+                    "elapsedMs": int((time.time() - t0) * 1000)}
+        if path == "/cdp":
+            payload = body if isinstance(body, dict) else None
+            if payload is None:
+                payload = {
+                    "method": q.get("method"),
+                    "params": json.loads(q["params"]) if q.get("params") else {},
+                    "sessionId": q.get("sessionId") or q.get("session"),
+                    "target": q.get("target"),
+                    "timeoutMs": q.get("timeoutMs"),
+                    "timeout": q.get("timeout"),
+                }
+            m = payload.get("method")
+            if not m:
+                raise BadRequestError("missing method")
+            params = payload.get("params") or {}
+            sid = payload.get("sessionId") or payload.get("session") or None
+            target = payload.get("target") or None
+            if not sid and target:
+                sid = cdp.send("Target.attachToTarget",
+                               {"targetId": target, "flatten": True})["sessionId"]
+            raw_to = payload.get("timeoutMs") if payload.get("timeoutMs") not in (None, "") else payload.get("timeout")
+            to = max(COMMAND_TIMEOUT, 30.0)
+            if raw_to not in (None, ""):
+                try:
+                    n = float(raw_to)
+                except (TypeError, ValueError):
+                    raise BadRequestError("timeout 应为数字") from None
+                if n > 0:
+                    sec = n / 1000.0 if payload.get("timeoutMs") not in (None, "") else n
+                    to = min(600.0, max(0.5, sec))
+            try:
+                r = cdp.send(m, params, sid, to)
+                return {"ok": True, "result": r}
+            except CdpProtocolError as e:
+                return {"ok": False, "cdpError": {"code": e.code, "message": e.cdp_message}}
         if path == "/shot":
             return {"ok": True, "path": cdp.shot(q.get("path") or "shot.png")}
         if path == "/cookies":
             cs = cdp.send("Storage.getCookies").get("cookies", [])
+            if q.get("full"):
+                return {"ok": True, "total": len(cs), "cookies": cs}
             dom = {}
             for c in cs:
                 d = c["domain"].lstrip(".")
