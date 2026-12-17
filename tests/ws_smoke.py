@@ -1,27 +1,33 @@
 #!/usr/bin/env python3
-"""WebSocket 转发端点的冒烟测试（纯标准库，配合 tests/mock_cdp.py 使用）。
+"""标准 CDP 接口冒烟测试（纯标准库，配合 tests/mock_cdp.py 使用）。
+
+验证 daemon 暴露的接口与浏览器调试端口完全一致（不多不少）、公开匿名、上游 WS 永不重连：
+  - HTTP /json/version、/json/list、/json、/json/protocol、/、/json/new、
+    /json/activate/<id>、/json/close/<id> 透明透传，URL 改写为 daemon 地址；
+    旧的自定义接口（/status、/js、/targets 等）不存在（404）。
+  - WS /devtools/browser/mock-uuid 与 /devtools/page/<targetId>：标准 CDP 消息收发、
+    事件、大帧、ping/pong、多客户端并发、各自断开互不影响。
+  - 上游 WS 连接数始终为 1（Mock.getConnCount），上游断开后 daemon 退出而不是重连。
 
 用法：
   mkdir -p tests/tmp
   printf '9987\\n/devtools/browser/mock-uuid\\n' > tests/tmp/DevToolsActivePort
   python tests/mock_cdp.py 9987 &
   CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort python python/cdp_daemon.py --port 9481 &
-  CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort node node/cdp-daemon.mjs --port 9482 &
   python tests/ws_smoke.py 9481
-  python tests/ws_smoke.py 9482
 """
 import base64
 import hashlib
+import http.client
 import json
 import os
 import socket
 import struct
 import sys
 import time
-import urllib.error
-import urllib.request
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WS_PATH = "/devtools/browser/mock-uuid"
 
 
 class WSClient:
@@ -124,158 +130,199 @@ class WSClient:
             pass
 
 
-def http_json(port, path, headers=None, timeout=30):
-    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers or {})
+def http_req(port, path, method="GET", body=None, headers=None, timeout=15):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        body = e.read().decode()
-        try:
-            obj = json.loads(body)
-        except ValueError:
-            obj = body
-        return e.code, obj
+        data = body.encode("utf-8") if isinstance(body, str) else body
+        h = dict(headers or {})
+        if data is not None and "Content-Length" not in h:
+            h["Content-Length"] = str(len(data))
+        conn.request(method, path, body=data, headers=h)
+        r = conn.getresponse()
+        raw = r.read()
+        return r.status, {k.lower(): v for k, v in r.getheaders()}, raw
+    finally:
+        conn.close()
 
 
-def http_post_json(port, path, obj, headers=None, timeout=30):
-    data = json.dumps(obj).encode("utf-8")
-    h = {"Content-Type": "application/json"}
-    if headers:
-        h.update(headers)
-    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=h, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        body = e.read().decode()
-        try:
-            o = json.loads(body)
-        except ValueError:
-            o = body
-        return e.code, o
+def recv_until_id(c, wanted):
+    events = []
+    while True:
+        m = c.recv_json()
+        if m.get("id") == wanted:
+            return m, events
+        if "id" not in m:
+            events.append(m)
 
 
-def wait_not_borrowed(port, headers=None, timeout=5.0):
-    end = time.time() + timeout
-    while time.time() < end:
-        _, obj = http_json(port, "/status", headers)
-        if obj.get("borrowed") is False:
-            return True
-        time.sleep(0.1)
-    return False
+def run(port):
+    # ---------- HTTP：与浏览器调试端口一致 ----------
+    st, _, b = http_req(port, "/json/version")
+    assert st == 200, (st, b)
+    ver = json.loads(b)
+    assert ver["Browser"] == "MockEdge/1.0" and ver["Protocol-Version"] == "1.3", ver
+    assert ver["User-Agent"] == "MockUA/1.0" and ver["V8-Version"] == "11.0", ver
+    assert ver["webSocketDebuggerUrl"] == f"ws://127.0.0.1:{port}{WS_PATH}", ver
+    assert "127.0.0.1:9987" not in b.decode(), ver
 
+    for p in ("/json/list", "/json"):
+        st, _, b = http_req(port, p)
+        assert st == 200, (p, st, b)
+        arr = json.loads(b)
+        assert isinstance(arr, list) and len(arr) >= 1, arr
+        t = arr[0]
+        assert set(t.keys()) == {"id", "type", "title", "url",
+                                 "webSocketDebuggerUrl", "devtoolsFrontendUrl"}, t
+        assert t["id"] == "T1" and t["type"] == "page", t
+        assert t["title"] == "Mock Page" and t["url"] == "https://mock.local/", t
+        assert t["webSocketDebuggerUrl"] == f"ws://127.0.0.1:{port}/devtools/page/T1", t
+        assert f"127.0.0.1:{port}/devtools/page/T1" in t["devtoolsFrontendUrl"], t
+        assert "127.0.0.1:9987" not in json.dumps(t), t
 
-def run(port, token=None):
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    ws_path = "/devtools/browser/edge-cdp-daemon" + (f"?token={token}" if token else "")
+    st, _, b = http_req(port, "/json/protocol")
+    assert st == 200 and json.loads(b) == {"version": {"major": "1", "minor": "3"}}, (st, b)
 
-    st, obj = http_json(port, "/status", headers)
-    assert st == 200 and obj["ok"] and obj.get("borrowed") is False, (st, obj)
-    st, ver = http_json(port, "/json/version", headers)
-    assert st == 200 and ver["webSocketDebuggerUrl"].startswith(f"ws://127.0.0.1:{port}/"), (st, ver)
+    st, h, b = http_req(port, "/")
+    assert st == 200 and "html" in h.get("content-type", ""), (st, h, b)
+    assert b"Inspectable pages" in b, b
+    assert f"http://127.0.0.1:{port}/json/list".encode() in b, b
+    assert b"127.0.0.1:9987" not in b, b
 
-    # GET /：入口说明，且列出的入口覆盖所有 HTTP 接口与 WS 转发端点
-    st, idx = http_json(port, "/", headers)
-    assert st == 200 and idx.get("ok") is True and idx.get("name") == "edge-cdp-daemon", (st, idx)
-    assert idx["websocket"]["url"].startswith(f"ws://127.0.0.1:{port}/"), idx.get("websocket")
-    listed = {e["path"] for e in idx["endpoints"]}
-    for must in ("/", "/status", "/json/version", "/targets", "/use", "/session", "/open",
-                 "/nav", "/js", "/cdp", "/shot", "/cookies", "/quit"):
-        assert must in listed, (must, listed)
+    st, _, b = http_req(port, "/json/new?url=https://new.example/", method="PUT")
+    assert st == 200, (st, b)
+    nt = json.loads(b)
+    assert nt["url"] == "https://new.example/", nt
+    new_id = nt["id"]
+    assert new_id != "T1", nt
+    assert nt["webSocketDebuggerUrl"] == f"ws://127.0.0.1:{port}/devtools/page/{new_id}", nt
+    st, _, b = http_req(port, f"/json/activate/{new_id}")
+    assert st == 200 and b == b"Target activated", (st, b)
+    st, _, b = http_req(port, f"/json/close/{new_id}")
+    assert st == 200 and b == b"Target is closing", (st, b)
+    st, _, b = http_req(port, "/json/list")
+    assert new_id not in [t["id"] for t in json.loads(b)], b
 
-    # Python / Node 两版行为对齐的 HTTP 接口
-    st, ts = http_json(port, "/targets?all=1", headers)
-    assert st == 200 and ts["targets"] and "type" in ts["targets"][0] \
-        and "attached" in ts["targets"][0], (st, ts)
-    st, s = http_json(port, "/session", headers)
-    assert st == 200 and s.get("session") and s.get("target"), (st, s)
-    st, ck = http_json(port, "/cookies?full=1", headers)
-    assert st == 200 and isinstance(ck.get("cookies"), list) and ck.get("total") == 3, (st, ck)
-    st, r = http_json(port, "/cdp?method=Browser.getVersion", headers)
-    assert st == 200 and r.get("ok") and r["result"]["product"] == "MockEdge/1.0", (st, r)
-    st, r = http_post_json(port, "/cdp", {"method": "Browser.getVersion"}, headers)
-    assert st == 200 and r.get("ok") and r["result"]["product"] == "MockEdge/1.0", (st, r)
-    st, r = http_post_json(port, "/js", {"expr": "1"}, headers)
-    assert st == 200 and r.get("ok") and r.get("value") == 2, (st, r)
+    # 旧的私有接口全部不存在：同一路径在浏览器调试端口上就是 404
+    for p in ("/status", "/js?expr=1", "/targets", "/cdp?method=Browser.getVersion",
+              "/cookies", "/open?url=about:blank", "/quit"):
+        st, _, b = http_req(port, p)
+        assert st == 404, (p, st, b)
+    st, _, b = http_req(port, "/nope")
+    assert st == 404 and b == b"Unknown path: /nope", (st, b)
 
-    # 先让守护进程建一个自己的 session（验证借出前会 detach，收回后能自动重新 attach）
-    st, js = http_json(port, "/js?expr=1", headers)
-    assert st == 200 and js["ok"], (st, js)
-
-    c = WSClient("127.0.0.1", port, ws_path, headers=headers)
+    # ---------- WS：browser 级端点 ----------
+    c = WSClient("127.0.0.1", port, WS_PATH)
+    c.send_text({"id": 900, "method": "Mock.getConnCount"})
+    r = c.recv_json()
+    base_conns = r["result"]["count"]
+    assert base_conns >= 1, r
     c.send_text({"id": 1, "method": "Browser.getVersion"})
     r = c.recv_json()
-    assert r.get("id") == 1 and r["result"]["product"] == "MockEdge/1.0", r
+    assert r == {"id": 1, "result": {"product": "MockEdge/1.0", "protocolVersion": "1.3"}}, r
 
     c.send_text({"id": 2, "method": "Target.attachToTarget",
                  "params": {"targetId": "T1", "flatten": True}})
     r = c.recv_json()
+    assert r.get("id") == 2 and r["result"].get("sessionId"), r
     sid = r["result"]["sessionId"]
-    assert r.get("id") == 2 and sid == "S-T1", r
 
-    # 事件（无 id）与响应顺序转发
     c.send_text({"id": 3, "method": "Runtime.evaluate",
                  "params": {"expression": "__event__"}, "sessionId": sid})
-    got_event, resp = None, None
-    while resp is None:
-        m = c.recv_json()
-        if "id" not in m:
-            got_event = m
-        elif m.get("id") == 3:
-            resp = m
-    assert got_event and got_event.get("method") == "Runtime.consoleAPICalled" \
-        and got_event.get("sessionId") == sid, got_event
-    assert resp["result"]["result"]["value"] == 2, resp
+    resp, events = recv_until_id(c, 3)
+    assert any(e.get("method") == "Runtime.consoleAPICalled" and e.get("sessionId") == sid
+               for e in events), events
+    assert resp["result"]["result"]["value"] == 2 and resp.get("sessionId") == sid, resp
 
-    # 大消息双向：70KB 表达式（客户端→上游）与 70KB 返回值（上游→客户端）
     big_expr = "1" + "+0" * 35000
     c.send_text({"id": 4, "method": "Runtime.evaluate",
                  "params": {"expression": big_expr}, "sessionId": sid})
-    assert c.recv_json().get("id") == 4
+    r, _ = recv_until_id(c, 4)
+    assert r["result"]["result"]["value"] == 2, r
     c.send_text({"id": 5, "method": "Runtime.evaluate",
                  "params": {"expression": "__big__"}, "sessionId": sid})
-    r = c.recv_json()
-    assert r.get("id") == 5 and len(r["result"]["result"]["value"]) == 70000, r
+    r, _ = recv_until_id(c, 5)
+    assert len(r["result"]["result"]["value"]) == 70000, r
 
-    # ping → pong
     c.send_frame(0x9, b"ping!")
     op, payload = c.recv()
     assert op == 0xA and payload == b"ping!", (op, payload)
 
-    # 独占期间：HTTP 命令 409，/status、/json/version 仍可用；第二个 WS 客户端被拒 409
-    st, js = http_json(port, "/js?expr=1", headers)
-    assert st == 409, (st, js)
-    st, obj = http_json(port, "/status", headers)
-    assert st == 200 and obj.get("borrowed") is True, (st, obj)
-    st, ver = http_json(port, "/json/version", headers)
-    assert st == 200, (st, ver)
-    st, idx2 = http_json(port, "/", headers)
-    assert st == 200 and idx2.get("ok") is True and idx2.get("state") == "up", (st, idx2)
-    try:
-        WSClient("127.0.0.1", port, ws_path, headers=headers)
-        raise AssertionError("second ws client should be rejected with 409")
-    except ConnectionError as e:
-        assert " 409 " in str(e) + " ", e
-
-    # 客户端断开 → 借用结束，HTTP 恢复，上游 WS 不断（重连会再弹 Edge 确认）
-    c.close()
-    assert wait_not_borrowed(port, headers), "borrow should end after ws client closes"
-    st, js = http_json(port, "/js?expr=1", headers)
-    assert st == 200 and js["ok"], (st, js)
-
-    # 粗暴断开（直接关 socket）也应恢复
-    c2 = WSClient("127.0.0.1", port, ws_path, headers=headers)
+    # 第二个 browser 客户端并发（不再有独占/409），两边 id 互不串号
+    c2 = WSClient("127.0.0.1", port, WS_PATH)
     c2.send_text({"id": 1, "method": "Browser.getVersion"})
-    assert c2.recv_json().get("id") == 1
+    r = c2.recv_json()
+    assert r.get("id") == 1 and r["result"]["product"] == "MockEdge/1.0", r
+    c.send_text({"id": 1, "method": "Browser.getVersion"})
+    r = c.recv_json()
+    assert r.get("id") == 1 and r["result"]["product"] == "MockEdge/1.0", r
+
+    # ---------- WS：page 级端点（独立 session，主 session 不带 sessionId） ----------
+    p1 = WSClient("127.0.0.1", port, "/devtools/page/T1")
+    p1.send_text({"id": 1, "method": "Runtime.evaluate", "params": {"expression": "1+1"}})
+    r = p1.recv_json()
+    assert r.get("id") == 1 and r["result"]["result"]["value"] == 2, r
+    assert "sessionId" not in r, r
+    p1.send_text({"id": 2, "method": "Runtime.evaluate", "params": {"expression": "__event__"}})
+    resp, events = recv_until_id(p1, 2)
+    assert any(e.get("method") == "Runtime.consoleAPICalled" for e in events), events
+    assert all("sessionId" not in e for e in events), events
+    assert "sessionId" not in resp and resp["result"]["result"]["value"] == 2, resp
+    p1.send_text({"id": 3, "method": "Runtime.evaluate", "params": {"expression": "__big__"}})
+    r = p1.recv_json()
+    assert r.get("id") == 3 and len(r["result"]["result"]["value"]) == 70000, r
+
+    p2 = WSClient("127.0.0.1", port, "/devtools/page/T1")
+    p2.send_text({"id": 1, "method": "Runtime.evaluate", "params": {"expression": "1+1"}})
+    r = p2.recv_json()
+    assert r.get("id") == 1 and r["result"]["result"]["value"] == 2, r
+    p1.send_text({"id": 4, "method": "Runtime.evaluate", "params": {"expression": "1+1"}})
+    r = p1.recv_json()
+    assert r.get("id") == 4 and r["result"]["result"]["value"] == 2, r
+
+    # 所有客户端共享同一条上游 WS：连接数始终不变（重连会 +1）
+    c.send_text({"id": 90, "method": "Mock.getConnCount"})
+    r = c.recv_json()
+    assert r.get("id") == 90 and r["result"]["count"] == base_conns, (r, base_conns)
+
+    # 客户端断开只清理自己的连接/session，不关上游、不重连
+    p1.close()
+    p2.close()
     c2.close()
-    assert wait_not_borrowed(port, headers), "borrow should end after abrupt ws close"
-    st, js = http_json(port, "/js?expr=1", headers)
-    assert st == 200 and js["ok"], (st, js)
+    time.sleep(0.3)
+    c3 = WSClient("127.0.0.1", port, WS_PATH)
+    c3.send_text({"id": 1, "method": "Mock.getConnCount"})
+    r = c3.recv_json()
+    assert r.get("id") == 1 and r["result"]["count"] == base_conns, (r, base_conns)
+    c3.send_text({"id": 2, "method": "Browser.getVersion"})
+    r = c3.recv_json()
+    assert r.get("id") == 2 and r["result"]["product"] == "MockEdge/1.0", r
+    c3.close()
+
+    # 非标准 WS 路径不存在（与浏览器一致：404）
+    for bad in ("/", "/devtools/browser/wrong", "/devtools/page/T999"):
+        try:
+            WSClient("127.0.0.1", port, bad)
+            raise AssertionError("should be rejected: " + bad)
+        except ConnectionError as e:
+            assert " 404 " in str(e) + " ", (bad, e)
+
+    # 上游断开 → daemon 退出，永不重连
+    c.send_text({"id": 99, "method": "Mock.closeUpstream"})
+    deadline = time.time() + 8
+    dead = False
+    while time.time() < deadline:
+        try:
+            http_req(port, "/json/version", timeout=1)
+            time.sleep(0.15)
+        except Exception:  # noqa: BLE001
+            dead = True
+            break
+    c.close()
+    assert dead, "daemon should exit (never reconnect) after upstream ws closes"
     print(f"[ws_smoke] port {port}: OK")
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        raise SystemExit("usage: python tests/ws_smoke.py <port> [token]")
-    run(int(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else None)
+        raise SystemExit("usage: python tests/ws_smoke.py <port>")
+    run(int(sys.argv[1]))

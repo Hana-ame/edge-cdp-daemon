@@ -1,18 +1,35 @@
 #!/usr/bin/env python3
-"""本地假 CDP 服务，用来验证 Python / Node 两个守护进程，不必再触发 Edge 的确认弹窗。"""
+"""本地假 CDP 服务，用来验证 Python / Node 两个守护进程，不必再触发 Edge 的确认弹窗。
+
+同一端口同时模拟浏览器的调试 HTTP 接口（/json/version、/json/list、/json/new、
+/json/activate、/json/close、/json/protocol、/）与浏览器级 WebSocket
+（/devtools/browser/mock-uuid），并支持几个仅测试用的 Mock.* 方法。
+"""
 import base64
 import hashlib
 import json
-import os
+import re
+import socket
 import struct
 import sys
 import threading
 import time
+from urllib.parse import parse_qs, urlparse
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9987
-STATE = {"targets": [{"targetId": "T1", "type": "page", "title": "Mock Page",
-                      "url": "https://mock.local/"}], "seq": 1,
-         "sessions": {}, "conns": 0}
+WS_PATH = "/devtools/browser/mock-uuid"
+STATE = {
+    "targets": [{"targetId": "T1", "type": "page", "title": "Mock Page",
+                 "url": "https://mock.local/"}],
+    "seq": 1,
+    "session_seq": 0,
+    "sessions": {},
+    "conns": 0,
+}
+PNG = base64.b64encode(bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d49444154789c6360000002000100 05fe02fea7d4b0a90000000049454e44ae426082".replace(" ", "")
+)).decode()
 
 
 class MockHang(Exception):
@@ -25,10 +42,6 @@ class MockError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
-PNG = base64.b64encode(bytes.fromhex(
-    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
-    "0000000d49444154789c6360000002000100 05fe02fea7d4b0a90000000049454e44ae426082".replace(" ", "")
-)).decode()
 
 
 def read_exact(sock, n):
@@ -54,22 +67,99 @@ def recv_frame(sock):
     return op, data
 
 
-def send_text(sock, text):
-    data = text.encode()
+def send_frame(sock, opcode, data=b""):
     n = len(data)
     if n < 126:
-        head = bytes([0x81, n])
+        head = bytes([0x80 | opcode, n])
     elif n < 65536:
-        head = bytes([0x81, 126]) + struct.pack(">H", n)
+        head = bytes([0x80 | opcode, 126]) + struct.pack(">H", n)
     else:
-        head = bytes([0x81, 127]) + struct.pack(">Q", n)
+        head = bytes([0x80 | opcode, 127]) + struct.pack(">Q", n)
     sock.sendall(head + data)
+
+
+def send_text(sock, text):
+    send_frame(sock, 0x1, text.encode("utf-8"))
+
+
+def target_json(t):
+    tid = t["targetId"]
+    return {
+        "id": tid,
+        "type": t["type"],
+        "title": t["title"],
+        "url": t["url"],
+        "webSocketDebuggerUrl": f"ws://127.0.0.1:{PORT}/devtools/page/{tid}",
+        "devtoolsFrontendUrl": (
+            f"devtools://devtools/bundled/inspector.html?ws=127.0.0.1:{PORT}/devtools/page/{tid}"
+        ),
+    }
+
+
+def new_target(url):
+    STATE["seq"] += 1
+    tid = f"T{STATE['seq']}"
+    STATE["targets"].append({"targetId": tid, "type": "page", "title": "New Tab", "url": url})
+    return next(t for t in STATE["targets"] if t["targetId"] == tid)
+
+
+def json_response(obj, status=200, ctype="application/json; charset=utf-8"):
+    return status, ctype, json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+def text_response(text, status=200, ctype="text/plain; charset=utf-8"):
+    return status, ctype, text.encode("utf-8")
+
+
+def handle_http(method, raw_path, headers, body):
+    host = headers.get("host", "")
+    # 模拟真实 Chrome 调试端口的 Host 校验：只接受 localhost / IP 字面量
+    if host and not re.match(r"^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", host):
+        return text_response("Host header is specified and is not an IP address or localhost.", 403)
+    u = urlparse(raw_path)
+    path = u.path
+    q = parse_qs(u.query)
+    if path == "/json/version":
+        return json_response({
+            "Browser": "MockEdge/1.0",
+            "Protocol-Version": "1.3",
+            "User-Agent": "MockUA/1.0",
+            "V8-Version": "11.0",
+            "WebKit-Version": "537.36",
+            "webSocketDebuggerUrl": f"ws://127.0.0.1:{PORT}{WS_PATH}",
+        })
+    if path in ("/json", "/json/list"):
+        return json_response([target_json(t) for t in STATE["targets"]])
+    if path == "/json/protocol":
+        return json_response({"version": {"major": "1", "minor": "3"}})
+    if path == "/json/new":
+        url = q.get("url", ["about:blank"])[0]
+        return json_response(target_json(new_target(url)))
+    if path.startswith("/json/activate/"):
+        tid = path[len("/json/activate/"):]
+        if any(t["targetId"] == tid for t in STATE["targets"]):
+            return text_response("Target activated")
+        return text_response("No such target id: " + tid, 404)
+    if path.startswith("/json/close/"):
+        tid = path[len("/json/close/"):]
+        before = len(STATE["targets"])
+        STATE["targets"] = [t for t in STATE["targets"] if t["targetId"] != tid]
+        if len(STATE["targets"]) != before:
+            return text_response("Target is closing")
+        return text_response("No such target id: " + tid, 404)
+    if path == "/":
+        html = (
+            "<html><body><h1>Inspectable pages</h1>"
+            f'<a href="http://127.0.0.1:{PORT}/json/list">json/list</a></body></html>'
+        )
+        return text_response(html, 200, "text/html; charset=utf-8")
+    return text_response("Unknown path: " + path, 404)
 
 
 def handle(msg):
     m, p = msg.get("method"), msg.get("params", {}) or {}
     sid = msg.get("sessionId")
-    # 模拟真实浏览器：session 绑定的标签被关掉后，后续带该 session 的命令返回 -32001
+    # 模拟真实浏览器：session 绑定的标签被关掉或 detach 后，后续带该 session 的命令返回 -32001
     if sid is not None and STATE["sessions"].get(sid) not in {
             t["targetId"] for t in STATE["targets"]}:
         raise MockError(-32001, "Session with given id not found.")
@@ -78,31 +168,38 @@ def handle(msg):
     if m == "Target.getTargets":
         return {"targetInfos": STATE["targets"]}
     if m == "Target.createTarget":
-        STATE["seq"] += 1
-        tid = f"T{STATE['seq']}"
-        STATE["targets"].append({"targetId": tid, "type": "page", "title": "New Tab",
-                                 "url": "about:blank"})
-        return {"targetId": tid}
+        t = new_target(p.get("url", "about:blank"))
+        return {"targetId": t["targetId"]}
     if m == "Target.attachToTarget":
         tid = p.get("targetId", "?")
-        sid = "S-" + tid
-        STATE["sessions"][sid] = tid
-        return {"sessionId": sid}
+        if not any(t["targetId"] == tid for t in STATE["targets"]):
+            raise MockError(-32000, "No target with given id")
+        STATE["session_seq"] += 1
+        new_sid = f"S-{tid}-{STATE['session_seq']}"
+        STATE["sessions"][new_sid] = tid
+        return {"sessionId": new_sid}
+    if m == "Target.detachFromTarget":
+        STATE["sessions"].pop(p.get("sessionId"), None)
+        return {}
     if m == "Target.closeTarget":
         tid = p.get("targetId")
         STATE["targets"] = [t for t in STATE["targets"] if t["targetId"] != tid]
         return {"success": True}
-    if m in ("Page.enable", "Runtime.enable", "Page.navigate"):
-        if m == "Page.navigate":
-            STATE["targets"][-1]["url"] = p.get("url", "")
-            STATE["targets"][-1]["title"] = "Navigated"
+    if m == "Page.navigate":
+        tid = STATE["sessions"].get(sid)
+        for t in STATE["targets"]:
+            if t["targetId"] == tid:
+                t["url"] = p.get("url", "")
+                t["title"] = "Navigated"
+        return {}
+    if m in ("Page.enable", "Runtime.enable", "Runtime.runIfWaitingForDebugger"):
         return {}
     if m == "Runtime.evaluate":
         e = p.get("expression", "")
-        if e == "__hang__":  # 测试用：永不回复，验证命令超时不会锁死守护进程
+        if e == "__hang__":  # 测试用：永不回复
             raise MockHang()
         if e == "__slow__":
-            time.sleep(3)  # 测试用：超时后才响应，验证迟到响应会被按 id 丢弃
+            time.sleep(3)
             return {"result": {"type": "number", "value": 99}}
         if e == "__big__":  # 测试用：返回 >64KB 的字符串，验证大帧（127 长度）双向转发
             return {"result": {"type": "string", "value": "x" * 70000}}
@@ -125,17 +222,11 @@ def handle(msg):
     return {}
 
 
-def serve(sock):
+def serve_ws(sock, headers, leftover=b""):
     try:
         STATE["conns"] += 1
         print(f"[mock] ws connection #{STATE['conns']}", flush=True)
-        req = b""
-        while b"\r\n\r\n" not in req:
-            req += sock.recv(4096)
-        key = ""
-        for line in req.decode("utf-8", "replace").split("\r\n"):
-            if line.lower().startswith("sec-websocket-key:"):
-                key = line.split(":", 1)[1].strip()
+        key = headers.get("sec-websocket-key", "")
         acc = base64.b64encode(hashlib.sha1(
             (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
         sock.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
@@ -144,35 +235,110 @@ def serve(sock):
             op, data = recv_frame(sock)
             if op == 0x8:
                 return
+            if op == 0x9:
+                send_frame(sock, 0xA, data)
+                continue
             if op not in (0x1, 0x2):
                 continue
-            msg = json.loads(data)
-            if (msg.get("method") == "Runtime.evaluate"
+            try:
+                msg = json.loads(data)
+            except ValueError:
+                continue
+            m = msg.get("method")
+            if m == "Mock.closeUpstream":
+                # 测试用：直接关闭这条上游 WS，验证 daemon 退出而不是重连
+                try:
+                    send_frame(sock, 0x8, struct.pack(">H", 1000))
+                except OSError:
+                    pass
+                return
+            if m == "Mock.getConnCount":
+                out = {"id": msg["id"], "result": {"count": STATE["conns"]}}
+                if msg.get("sessionId") is not None:
+                    out["sessionId"] = msg.get("sessionId")
+                send_text(sock, json.dumps(out))
+                continue
+            if (m == "Runtime.evaluate"
                     and (msg.get("params") or {}).get("expression") == "__event__"):
                 # 测试用：先推一条事件（无 id），再回正常响应，验证事件转发与顺序
-                send_text(sock, json.dumps({
+                ev = {
                     "method": "Runtime.consoleAPICalled",
                     "params": {"type": "log", "args": []},
-                    "sessionId": msg.get("sessionId"),
-                }))
+                }
+                if msg.get("sessionId") is not None:
+                    ev["sessionId"] = msg.get("sessionId")
+                send_text(sock, json.dumps(ev))
             try:
-                out = {"id": msg["id"], "result": handle(msg)}
+                result = handle(msg)
+                out = {"id": msg["id"], "result": result}
             except MockHang:
                 continue
             except MockError as e:
                 out = {"id": msg["id"], "error": {"code": e.code, "message": str(e)}}
+            if msg.get("sessionId") is not None:
+                out["sessionId"] = msg.get("sessionId")
             send_text(sock, json.dumps(out))
     except Exception:  # noqa: BLE001
         pass
     finally:
-        sock.close()
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
-srv = __import__("socket").socket()
-srv.setsockopt(__import__("socket").SOL_SOCKET, __import__("socket").SO_REUSEADDR, 1)
+def serve(sock):
+    try:
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            c = sock.recv(4096)
+            if not c:
+                return
+            buf += c
+        head, rest = buf.split(b"\r\n\r\n", 1)
+        lines = head.decode("utf-8", "replace").split("\r\n")
+        parts = lines[0].split(" ")
+        method = parts[0] if parts else "GET"
+        raw_path = parts[1] if len(parts) > 1 else "/"
+        headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        if headers.get("upgrade", "").lower() == "websocket":
+            serve_ws(sock, headers, rest)
+            return
+        length = int(headers.get("content-length", "0") or 0)
+        body = rest
+        while len(body) < length:
+            c = sock.recv(min(65536, length - len(body)))
+            if not c:
+                break
+            body += c
+        body = body[:length]
+        status, ctype, resp_body = handle_http(method, raw_path, headers, body)
+        reason = {200: "OK", 403: "Forbidden", 404: "Not Found"}.get(status, "OK")
+        out_body = b"" if method == "HEAD" else resp_body
+        sock.sendall((
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: {ctype}\r\n"
+            f"Content-Length: {len(resp_body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode() + out_body)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(("127.0.0.1", PORT))
-srv.listen(8)
-print(f"[mock] ws://127.0.0.1:{PORT}/devtools/browser/mock-uuid", flush=True)
+srv.listen(16)
+print(f"[mock] http://127.0.0.1:{PORT}/json/version  ws://127.0.0.1:{PORT}{WS_PATH}", flush=True)
 while True:
     c, _ = srv.accept()
     threading.Thread(target=serve, args=(c,), daemon=True).start()
