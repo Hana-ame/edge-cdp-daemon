@@ -1,0 +1,1816 @@
+// edge-cdp-daemon (C++17, zero external dependencies, single file)
+//
+// Transparent CDP proxy: exposes exactly the browser debugging HTTP + WS
+// interface, public and anonymous, and connects to the browser WS exactly once
+// (never reconnects; exits when upstream closes).
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+using sock_t = SOCKET;
+using ssize_t = SSIZE_T;
+#define INVALID_SOCK INVALID_SOCKET
+#define SOCK_CLOSE ::closesocket
+#define SOCK_ERRNO WSAGetLastError()
+#else
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <signal.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+using sock_t = int;
+#define INVALID_SOCK (-1)
+#define SOCK_CLOSE ::close
+#define SOCK_ERRNO errno
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+static const char* WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+// ---------------------------------------------------------------------------
+// logging (ASCII only; never throws, safe under redirected stdout)
+// ---------------------------------------------------------------------------
+static void log_line(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(stdout, fmt, ap);
+    va_end(ap);
+    std::fputc('\n', stdout);
+    std::fflush(stdout);
+}
+
+static void log_err_line(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    std::fputc('\n', stderr);
+    std::fflush(stderr);
+}
+
+// ---------------------------------------------------------------------------
+// small utils
+// ---------------------------------------------------------------------------
+static std::string to_lower(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    }
+    return s;
+}
+
+static std::string trim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+static std::string url_decode(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size()) {
+            auto hex = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            int h = hex(s[i + 1]), l = hex(s[i + 2]);
+            if (h >= 0 && l >= 0) {
+                out.push_back(char((h << 4) | l));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+static void replace_all(std::string& s, const std::string& from, const std::string& to) {
+    if (from.empty()) return;
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::string::npos) {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+}
+
+static bool socket_write_all(sock_t s, const char* data, size_t n) {
+    size_t sent = 0;
+    while (sent < n) {
+#ifdef _WIN32
+        int k = ::send(s, data + sent, (int)std::min<size_t>(n - sent, 1 << 20), 0);
+#else
+        ssize_t k = ::send(s, data + sent, n - sent, 0);
+#endif
+        if (k < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            return false;
+        }
+        if (k == 0) return false;
+        sent += (size_t)k;
+    }
+    return true;
+}
+
+static bool socket_write_all(sock_t s, const std::string& data) {
+    return socket_write_all(s, data.data(), data.size());
+}
+
+static ssize_t socket_recv_some(sock_t s, char* buf, size_t n) {
+    for (;;) {
+#ifdef _WIN32
+        int k = ::recv(s, buf, (int)std::min<size_t>(n, 1 << 20), 0);
+        if (k < 0) {
+            int e = WSAGetLastError();
+            if (e == WSAEINTR) continue;
+        }
+        return k;
+#else
+        ssize_t k = ::recv(s, buf, n, 0);
+        if (k < 0 && errno == EINTR) continue;
+        return k;
+#endif
+    }
+}
+
+static bool set_nonblocking(sock_t s, bool nb) {
+#ifdef _WIN32
+    u_long on = nb ? 1 : 0;
+    return ioctlsocket(s, FIONBIO, &on) == 0;
+#else
+    int flags = fcntl(s, F_GETFL, 0);
+    if (flags < 0) return false;
+    if (nb) flags |= O_NONBLOCK;
+    else flags &= ~O_NONBLOCK;
+    return fcntl(s, F_SETFL, flags) == 0;
+#endif
+}
+
+// timeout_ms < 0: infinite
+static int wait_socket(sock_t s, bool for_write, long long timeout_ms) {
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(s, &fds);
+    struct timeval tv;
+    struct timeval* ptv = nullptr;
+    if (timeout_ms >= 0) {
+        tv.tv_sec = (long)(timeout_ms / 1000);
+        tv.tv_usec = (long)((timeout_ms % 1000) * 1000);
+        ptv = &tv;
+    }
+#ifdef _WIN32
+    int n = select(0, for_write ? nullptr : &fds, for_write ? &fds : nullptr, nullptr, ptv);
+#else
+    int n = select((int)s + 1, for_write ? nullptr : &fds, for_write ? &fds : nullptr, nullptr, ptv);
+#endif
+    if (n < 0) return -1;
+    return n;
+}
+
+static long long now_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+static sock_t connect_tcp(const std::string& host, int port, long long timeout_ms) {
+    struct addrinfo hints;
+    std::memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    struct addrinfo* res = nullptr;
+    std::string portstr = std::to_string(port);
+    if (getaddrinfo(host.c_str(), portstr.c_str(), &hints, &res) != 0 || !res) {
+        throw std::runtime_error("resolve failed");
+    }
+    sock_t s = INVALID_SOCK;
+    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
+        sock_t fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd == INVALID_SOCK) continue;
+        if (timeout_ms < 0) {
+            if (::connect(fd, ai->ai_addr, (int)ai->ai_addrlen) == 0) {
+                s = fd;
+                break;
+            }
+            SOCK_CLOSE(fd);
+        } else {
+            set_nonblocking(fd, true);
+#ifdef _WIN32
+            int rc = ::connect(fd, ai->ai_addr, (int)ai->ai_addrlen);
+            bool inprog = (rc != 0 && WSAGetLastError() == WSAEWOULDBLOCK);
+#else
+            int rc = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
+            bool inprog = (rc != 0 && (errno == EINPROGRESS || errno == EWOULDBLOCK));
+#endif
+            if (rc == 0) {
+                set_nonblocking(fd, false);
+                s = fd;
+                break;
+            }
+            if (!inprog) {
+                SOCK_CLOSE(fd);
+                continue;
+            }
+            int w = wait_socket(fd, true, timeout_ms);
+            if (w <= 0) {
+                SOCK_CLOSE(fd);
+                continue;
+            }
+            int err = 0;
+#ifdef _WIN32
+            int elen = (int)sizeof(err);
+#else
+            socklen_t elen = sizeof(err);
+#endif
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&err, &elen) != 0 || err != 0) {
+                SOCK_CLOSE(fd);
+                continue;
+            }
+            set_nonblocking(fd, false);
+            s = fd;
+            break;
+        }
+    }
+    freeaddrinfo(res);
+    if (s == INVALID_SOCK) throw std::runtime_error("connect failed");
+    return s;
+}
+
+static sock_t listen_tcp(const std::string& host, int port) {
+    struct addrinfo hints;
+    std::memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    struct addrinfo* res = nullptr;
+    std::string portstr = std::to_string(port);
+    const char* h = (host.empty() || host == "0.0.0.0") ? "0.0.0.0" : host.c_str();
+    if (getaddrinfo(h, portstr.c_str(), &hints, &res) != 0 || !res) {
+        throw std::runtime_error("resolve listen address failed");
+    }
+    sock_t s = INVALID_SOCK;
+    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
+        sock_t fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd == INVALID_SOCK) continue;
+        int yes = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&yes, sizeof(yes));
+        if (::bind(fd, ai->ai_addr, (int)ai->ai_addrlen) == 0 && ::listen(fd, 64) == 0) {
+            s = fd;
+            break;
+        }
+        SOCK_CLOSE(fd);
+    }
+    freeaddrinfo(res);
+    if (s == INVALID_SOCK) throw std::runtime_error("bind/listen failed");
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// SHA1 + Base64
+// ---------------------------------------------------------------------------
+struct Sha1 {
+    uint32_t h[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
+    std::string buf;
+    uint64_t total = 0;
+
+    static uint32_t rol(uint32_t v, int b) { return (v << b) | (v >> (32 - b)); }
+
+    void block(const unsigned char* p) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
+                   ((uint32_t)p[i * 4 + 2] << 8) | (uint32_t)p[i * 4 + 3];
+        }
+        for (int i = 16; i < 80; ++i) w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; ++i) {
+            uint32_t f, k;
+            if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+            else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1u; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+            else { f = b ^ c ^ d; k = 0xCA62C1D6u; }
+            uint32_t t = rol(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = rol(b, 30); b = a; a = t;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+    }
+
+    void update(const char* data, size_t n) {
+        total += n;
+        buf.append(data, n);
+        size_t off = 0;
+        while (buf.size() - off >= 64) {
+            block((const unsigned char*)buf.data() + off);
+            off += 64;
+        }
+        if (off) buf.erase(0, off);
+    }
+
+    std::string digest() {
+        uint64_t bits = total * 8;
+        std::string pad = buf;
+        pad.push_back((char)0x80);
+        while (pad.size() % 64 != 56) pad.push_back((char)0);
+        for (int i = 7; i >= 0; --i) pad.push_back((char)((bits >> (i * 8)) & 0xFF));
+        for (size_t off = 0; off < pad.size(); off += 64) block((const unsigned char*)pad.data() + off);
+        std::string out(20, '\0');
+        for (int i = 0; i < 5; ++i) {
+            out[i * 4] = (char)((h[i] >> 24) & 0xFF);
+            out[i * 4 + 1] = (char)((h[i] >> 16) & 0xFF);
+            out[i * 4 + 2] = (char)((h[i] >> 8) & 0xFF);
+            out[i * 4 + 3] = (char)(h[i] & 0xFF);
+        }
+        return out;
+    }
+};
+
+static std::string sha1_raw(const std::string& data) {
+    Sha1 s;
+    s.update(data.data(), data.size());
+    return s.digest();
+}
+
+static std::string base64_encode(const std::string& in) {
+    static const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    size_t i = 0;
+    while (i + 2 < in.size()) {
+        unsigned v = ((unsigned char)in[i] << 16) | ((unsigned char)in[i + 1] << 8) | (unsigned char)in[i + 2];
+        out.push_back(tbl[(v >> 18) & 63]);
+        out.push_back(tbl[(v >> 12) & 63]);
+        out.push_back(tbl[(v >> 6) & 63]);
+        out.push_back(tbl[v & 63]);
+        i += 3;
+    }
+    if (i + 1 == in.size()) {
+        unsigned v = ((unsigned char)in[i] << 16);
+        out.push_back(tbl[(v >> 18) & 63]);
+        out.push_back(tbl[(v >> 12) & 63]);
+        out += "==";
+    } else if (i + 2 == in.size()) {
+        unsigned v = ((unsigned char)in[i] << 16) | ((unsigned char)in[i + 1] << 8);
+        out.push_back(tbl[(v >> 18) & 63]);
+        out.push_back(tbl[(v >> 12) & 63]);
+        out.push_back(tbl[(v >> 6) & 63]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+static std::string random_bytes(size_t n) {
+    std::string out(n, '\0');
+    try {
+        std::random_device rd;
+        for (size_t i = 0; i < n; ++i) out[i] = (char)(rd() & 0xFF);
+    } catch (...) {
+        static std::atomic<unsigned> ctr{0};
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = (char)(((unsigned)std::chrono::steady_clock::now().time_since_epoch().count() +
+                             ctr.fetch_add(1) * 1315423911u) >> (i % 8 * 8));
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// minimal JSON parser / serializer
+// ---------------------------------------------------------------------------
+struct Json {
+    enum Type { NUL, BOOL, NUM, STR, ARR, OBJ } type = NUL;
+    bool b = false;
+    std::string s;  // string value or raw number token
+    std::vector<Json> a;
+    std::vector<std::pair<std::string, Json>> o;
+
+    static Json null() { return Json(); }
+    static Json boolean(bool v) { Json j; j.type = BOOL; j.b = v; return j; }
+    static Json num(long long v) { Json j; j.type = NUM; j.s = std::to_string(v); return j; }
+    static Json str(const std::string& v) { Json j; j.type = STR; j.s = v; return j; }
+    static Json arr() { Json j; j.type = ARR; return j; }
+    static Json obj() { Json j; j.type = OBJ; return j; }
+
+    bool is_obj() const { return type == OBJ; }
+    bool is_arr() const { return type == ARR; }
+    bool is_str() const { return type == STR; }
+    bool is_null() const { return type == NUL; }
+
+    const Json* get(const std::string& key) const {
+        if (type != OBJ) return nullptr;
+        for (const auto& kv : o) if (kv.first == key) return &kv.second;
+        return nullptr;
+    }
+    Json* find(const std::string& key) {
+        if (type != OBJ) return nullptr;
+        for (auto& kv : o) if (kv.first == key) return &kv.second;
+        return nullptr;
+    }
+    void set(const std::string& key, Json v) {
+        if (type != OBJ) { type = OBJ; o.clear(); }
+        for (auto& kv : o) {
+            if (kv.first == key) { kv.second = std::move(v); return; }
+        }
+        o.emplace_back(key, std::move(v));
+    }
+    void erase(const std::string& key) {
+        if (type != OBJ) return;
+        for (size_t i = 0; i < o.size(); ++i) {
+            if (o[i].first == key) { o.erase(o.begin() + (long)i); return; }
+        }
+    }
+    long long as_i64() const {
+        if (type != NUM) return 0;
+        char* end = nullptr;
+        long long v = std::strtoll(s.c_str(), &end, 10);
+        if (!end || *end != '\0') return 0;
+        return v;
+    }
+
+    static std::string escape_str(const std::string& v) {
+        std::string out;
+        out.reserve(v.size() + 2);
+        out.push_back('"');
+        for (unsigned char c : v) {
+            switch (c) {
+                case '"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (c < 0x20) {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                        out += buf;
+                    } else {
+                        out.push_back((char)c);
+                    }
+            }
+        }
+        out.push_back('"');
+        return out;
+    }
+
+    std::string dump() const {
+        switch (type) {
+            case NUL: return "null";
+            case BOOL: return b ? "true" : "false";
+            case NUM: return s.empty() ? "0" : s;
+            case STR: return escape_str(s);
+            case ARR: {
+                std::string out = "[";
+                for (size_t i = 0; i < a.size(); ++i) {
+                    if (i) out.push_back(',');
+                    out += a[i].dump();
+                }
+                out.push_back(']');
+                return out;
+            }
+            case OBJ: {
+                std::string out = "{";
+                for (size_t i = 0; i < o.size(); ++i) {
+                    if (i) out.push_back(',');
+                    out += escape_str(o[i].first);
+                    out.push_back(':');
+                    out += o[i].second.dump();
+                }
+                out.push_back('}');
+                return out;
+            }
+        }
+        return "null";
+    }
+
+    struct Parser {
+        const std::string& src;
+        size_t p = 0;
+        int depth = 0;
+        explicit Parser(const std::string& s) : src(s) {}
+        void ws() {
+            while (p < src.size() && (src[p] == ' ' || src[p] == '\t' || src[p] == '\r' || src[p] == '\n')) ++p;
+        }
+        static void append_utf8(std::string& out, unsigned cp) {
+            if (cp <= 0x7F) out.push_back((char)cp);
+            else if (cp <= 0x7FF) {
+                out.push_back((char)(0xC0 | (cp >> 6)));
+                out.push_back((char)(0x80 | (cp & 0x3F)));
+            } else if (cp <= 0xFFFF) {
+                out.push_back((char)(0xE0 | (cp >> 12)));
+                out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+                out.push_back((char)(0x80 | (cp & 0x3F)));
+            } else {
+                out.push_back((char)(0xF0 | (cp >> 18)));
+                out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+                out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+                out.push_back((char)(0x80 | (cp & 0x3F)));
+            }
+        }
+        bool parse_hex4(unsigned& v) {
+            if (p + 4 > src.size()) return false;
+            v = 0;
+            for (int i = 0; i < 4; ++i) {
+                char c = src[p++];
+                int h;
+                if (c >= '0' && c <= '9') h = c - '0';
+                else if (c >= 'a' && c <= 'f') h = c - 'a' + 10;
+                else if (c >= 'A' && c <= 'F') h = c - 'A' + 10;
+                else return false;
+                v = (v << 4) | (unsigned)h;
+            }
+            return true;
+        }
+        bool parse_string(std::string& out) {
+            if (p >= src.size() || src[p] != '"') return false;
+            ++p;
+            out.clear();
+            while (p < src.size()) {
+                unsigned char c = (unsigned char)src[p++];
+                if (c == '"') return true;
+                if (c == '\\') {
+                    if (p >= src.size()) return false;
+                    char e = src[p++];
+                    switch (e) {
+                        case '"': out.push_back('"'); break;
+                        case '\\': out.push_back('\\'); break;
+                        case '/': out.push_back('/'); break;
+                        case 'b': out.push_back('\b'); break;
+                        case 'f': out.push_back('\f'); break;
+                        case 'n': out.push_back('\n'); break;
+                        case 'r': out.push_back('\r'); break;
+                        case 't': out.push_back('\t'); break;
+                        case 'u': {
+                            unsigned cp;
+                            if (!parse_hex4(cp)) return false;
+                            if (cp >= 0xD800 && cp <= 0xDBFF) {
+                                if (p + 2 <= src.size() && src[p] == '\\' && src[p + 1] == 'u') {
+                                    p += 2;
+                                    unsigned lo;
+                                    if (!parse_hex4(lo)) return false;
+                                    if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                    } else {
+                                        append_utf8(out, cp);
+                                        cp = lo;
+                                    }
+                                }
+                            }
+                            append_utf8(out, cp);
+                            break;
+                        }
+                        default: return false;
+                    }
+                } else {
+                    out.push_back((char)c);
+                }
+            }
+            return false;
+        }
+        bool parse_value(Json& out) {
+            ws();
+            if (p >= src.size()) return false;
+            if (++depth > 200) return false;
+            bool ok = false;
+            char c = src[p];
+            if (c == '{') {
+                ++p;
+                out = Json::obj();
+                ws();
+                if (p < src.size() && src[p] == '}') { ++p; ok = true; }
+                else {
+                    while (true) {
+                        ws();
+                        std::string key;
+                        if (!parse_string(key)) break;
+                        ws();
+                        if (p >= src.size() || src[p] != ':') break;
+                        ++p;
+                        Json v;
+                        if (!parse_value(v)) break;
+                        out.set(key, std::move(v));
+                        ws();
+                        if (p >= src.size()) break;
+                        if (src[p] == ',') { ++p; continue; }
+                        if (src[p] == '}') { ++p; ok = true; }
+                        break;
+                    }
+                }
+            } else if (c == '[') {
+                ++p;
+                out = Json::arr();
+                ws();
+                if (p < src.size() && src[p] == ']') { ++p; ok = true; }
+                else {
+                    while (true) {
+                        Json v;
+                        if (!parse_value(v)) break;
+                        out.a.push_back(std::move(v));
+                        ws();
+                        if (p >= src.size()) break;
+                        if (src[p] == ',') { ++p; continue; }
+                        if (src[p] == ']') { ++p; ok = true; }
+                        break;
+                    }
+                }
+            } else if (c == '"') {
+                std::string v;
+                if (parse_string(v)) { out = Json::str(v); ok = true; }
+            } else if (c == 't') {
+                if (src.compare(p, 4, "true") == 0) { p += 4; out = Json::boolean(true); ok = true; }
+            } else if (c == 'f') {
+                if (src.compare(p, 5, "false") == 0) { p += 5; out = Json::boolean(false); ok = true; }
+            } else if (c == 'n') {
+                if (src.compare(p, 4, "null") == 0) { p += 4; out = Json::null(); ok = true; }
+            } else if (c == '-' || (c >= '0' && c <= '9')) {
+                size_t start = p;
+                if (src[p] == '-') ++p;
+                if (p < src.size() && src[p] == '0') ++p;
+                else while (p < src.size() && src[p] >= '0' && src[p] <= '9') ++p;
+                if (p < src.size() && src[p] == '.') {
+                    ++p;
+                    while (p < src.size() && src[p] >= '0' && src[p] <= '9') ++p;
+                }
+                if (p < src.size() && (src[p] == 'e' || src[p] == 'E')) {
+                    ++p;
+                    if (p < src.size() && (src[p] == '+' || src[p] == '-')) ++p;
+                    while (p < src.size() && src[p] >= '0' && src[p] <= '9') ++p;
+                }
+                out = Json(); out.type = NUM; out.s = src.substr(start, p - start); ok = true;
+            }
+            --depth;
+            return ok;
+        }
+    };
+
+    static bool parse(const std::string& text, Json& out) {
+        Parser ps(text);
+        Json v;
+        if (!ps.parse_value(v)) return false;
+        ps.ws();
+        if (ps.p != text.size()) return false;
+        out = std::move(v);
+        return true;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// WebSocket framing helpers
+// ---------------------------------------------------------------------------
+struct WsFrame {
+    bool fin = false;
+    int opcode = 0;
+    std::string payload;
+};
+
+static std::string ws_encode_frame(int opcode, const std::string& payload, bool mask) {
+    std::string out;
+    out.reserve(payload.size() + 14);
+    out.push_back((char)(0x80 | (opcode & 0x0F)));
+    size_t n = payload.size();
+    unsigned char mbit = mask ? 0x80 : 0;
+    if (n < 126) {
+        out.push_back((char)(mbit | (unsigned char)n));
+    } else if (n < 65536) {
+        out.push_back((char)(mbit | 126));
+        out.push_back((char)((n >> 8) & 0xFF));
+        out.push_back((char)(n & 0xFF));
+    } else {
+        out.push_back((char)(mbit | 127));
+        for (int i = 7; i >= 0; --i) out.push_back((char)((n >> (i * 8)) & 0xFF));
+    }
+    if (mask) {
+        unsigned char key[4];
+        std::string r = random_bytes(4);
+        for (int i = 0; i < 4; ++i) key[i] = (unsigned char)r[i];
+        out.append((char*)key, 4);
+        size_t start = out.size();
+        out.append(payload);
+        for (size_t i = 0; i < n; ++i) out[start + i] = (char)((unsigned char)out[start + i] ^ key[i & 3]);
+    } else {
+        out.append(payload);
+    }
+    return out;
+}
+
+// Returns false if the buffer does not contain a complete frame yet.
+// Throws std::runtime_error on invalid/oversized frames.
+static bool ws_try_pop(std::string& buf, WsFrame& out) {
+    if (buf.size() < 2) return false;
+    unsigned char b0 = (unsigned char)buf[0];
+    unsigned char b1 = (unsigned char)buf[1];
+    bool fin = (b0 & 0x80) != 0;
+    int opcode = b0 & 0x0F;
+    bool masked = (b1 & 0x80) != 0;
+    uint64_t len = (uint64_t)(b1 & 0x7F);
+    size_t idx = 2;
+    if (len == 126) {
+        if (buf.size() < 4) return false;
+        len = ((uint64_t)(unsigned char)buf[2] << 8) | (unsigned char)buf[3];
+        idx = 4;
+    } else if (len == 127) {
+        if (buf.size() < 10) return false;
+        len = 0;
+        for (int i = 0; i < 8; ++i) len = (len << 8) | (unsigned char)buf[2 + i];
+        idx = 10;
+    }
+    if (len > (uint64_t)256 * 1024 * 1024) throw std::runtime_error("ws frame too large");
+    unsigned char mask[4] = {0, 0, 0, 0};
+    if (masked) {
+        if (buf.size() < idx + 4) return false;
+        for (int i = 0; i < 4; ++i) mask[i] = (unsigned char)buf[idx + i];
+        idx += 4;
+    }
+    if (buf.size() < idx + (size_t)len) return false;
+    std::string payload = buf.substr(idx, (size_t)len);
+    if (masked) {
+        for (size_t i = 0; i < payload.size(); ++i) payload[i] = (char)((unsigned char)payload[i] ^ mask[i & 3]);
+    }
+    out.fin = fin;
+    out.opcode = opcode;
+    out.payload = std::move(payload);
+    buf.erase(0, idx + (size_t)len);
+    return true;
+}
+
+static bool recv_until_delim(sock_t s, std::string& buf, const std::string& delim,
+                             long long timeout_ms, std::string& head) {
+    long long deadline = (timeout_ms >= 0) ? now_ms() + timeout_ms : -1;
+    for (;;) {
+        size_t pos = buf.find(delim);
+        if (pos != std::string::npos) {
+            head = buf.substr(0, pos);
+            buf.erase(0, pos + delim.size());
+            return true;
+        }
+        if (timeout_ms >= 0) {
+            long long rem = deadline - now_ms();
+            if (rem <= 0) return false;
+            int w = wait_socket(s, false, rem);
+            if (w <= 0) return false;
+        }
+        char tmp[65536];
+        ssize_t n = socket_recv_some(s, tmp, sizeof(tmp));
+        if (n <= 0) return false;
+        buf.append(tmp, (size_t)n);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP header / request / response helpers
+// ---------------------------------------------------------------------------
+struct Header {
+    std::string name;
+    std::string value;
+};
+
+static const Header* find_header(const std::vector<Header>& headers, const std::string& lower_name) {
+    for (const auto& h : headers) {
+        if (to_lower(h.name) == lower_name) return &h;
+    }
+    return nullptr;
+}
+
+static std::string get_header(const std::vector<Header>& headers, const std::string& lower_name,
+                              const std::string& def = "") {
+    const Header* h = find_header(headers, lower_name);
+    return h ? h->value : def;
+}
+
+struct HttpRequest {
+    std::string method;
+    std::string target;
+    std::string version;
+    std::vector<Header> headers;
+    std::string body;
+};
+
+struct HttpResponse {
+    int status = 0;
+    std::string reason;
+    std::vector<Header> headers;
+    std::string body;
+};
+
+static void parse_headers(const std::string& head, size_t first_line_end, std::vector<Header>& out) {
+    size_t pos = first_line_end;
+    while (pos < head.size()) {
+        size_t eol = head.find("\r\n", pos);
+        if (eol == std::string::npos) eol = head.size();
+        std::string line = head.substr(pos, eol - pos);
+        pos = eol + 2;
+        if (line.empty()) continue;
+        size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        Header h;
+        h.name = trim(line.substr(0, colon));
+        h.value = trim(line.substr(colon + 1));
+        out.push_back(std::move(h));
+    }
+}
+
+static bool read_http_request(sock_t s, std::string& buf, HttpRequest& req) {
+    std::string head;
+    if (!recv_until_delim(s, buf, "\r\n\r\n", 60000, head)) return false;
+    size_t line_end = head.find("\r\n");
+    std::string first = (line_end == std::string::npos) ? head : head.substr(0, line_end);
+    std::istringstream iss(first);
+    std::string extra;
+    if (!(iss >> req.method >> req.target >> req.version)) return false;
+    parse_headers(head, line_end == std::string::npos ? head.size() : line_end + 2, req.headers);
+    size_t cl = 0;
+    const Header* clh = find_header(req.headers, "content-length");
+    if (clh) {
+        try { cl = (size_t)std::stoull(trim(clh->value)); } catch (...) { cl = 0; }
+    }
+    if (cl > 64u * 1024 * 1024) return false;
+    while (buf.size() < cl) {
+        char tmp[65536];
+        ssize_t n = socket_recv_some(s, tmp, sizeof(tmp));
+        if (n <= 0) return false;
+        buf.append(tmp, (size_t)n);
+    }
+    req.body = buf.substr(0, cl);
+    buf.erase(0, cl);
+    return true;
+}
+
+static bool read_http_response(sock_t s, std::string& buf, bool head_request, HttpResponse& resp) {
+    std::string head;
+    if (!recv_until_delim(s, buf, "\r\n\r\n", 90000, head)) return false;
+    size_t line_end = head.find("\r\n");
+    std::string first = (line_end == std::string::npos) ? head : head.substr(0, line_end);
+    size_t sp1 = first.find(' ');
+    if (sp1 == std::string::npos) return false;
+    size_t sp2 = first.find(' ', sp1 + 1);
+    std::string status_s = first.substr(sp1 + 1, (sp2 == std::string::npos ? first.size() : sp2) - sp1 - 1);
+    try { resp.status = std::stoi(status_s); } catch (...) { return false; }
+    resp.reason = (sp2 == std::string::npos) ? "" : first.substr(sp2 + 1);
+    parse_headers(head, line_end == std::string::npos ? head.size() : line_end + 2, resp.headers);
+    if (head_request) return true;
+
+    std::string te = to_lower(get_header(resp.headers, "transfer-encoding"));
+    if (te.find("chunked") != std::string::npos) {
+        std::string body;
+        for (;;) {
+            std::string size_line;
+            if (!recv_until_delim(s, buf, "\r\n", 90000, size_line)) return false;
+            size_t semi = size_line.find(';');
+            if (semi != std::string::npos) size_line = size_line.substr(0, semi);
+            size_line = trim(size_line);
+            if (size_line.empty()) return false;
+            size_t chunk = 0;
+            try { chunk = (size_t)std::stoull(size_line, nullptr, 16); } catch (...) { return false; }
+            if (chunk == 0) {
+                // consume trailers until empty line (or just the final CRLF)
+                std::string trailer;
+                while (recv_until_delim(s, buf, "\r\n", 90000, trailer)) {
+                    if (trailer.empty()) break;
+                }
+                break;
+            }
+            while (buf.size() < chunk + 2) {
+                char tmp[65536];
+                ssize_t n = socket_recv_some(s, tmp, sizeof(tmp));
+                if (n <= 0) return false;
+                buf.append(tmp, (size_t)n);
+            }
+            body.append(buf, 0, chunk);
+            buf.erase(0, chunk + 2);
+        }
+        resp.body = std::move(body);
+        return true;
+    }
+
+    const Header* clh = find_header(resp.headers, "content-length");
+    if (clh) {
+        size_t cl = 0;
+        try { cl = (size_t)std::stoull(trim(clh->value)); } catch (...) { cl = 0; }
+        while (buf.size() < cl) {
+            char tmp[65536];
+            ssize_t n = socket_recv_some(s, tmp, sizeof(tmp));
+            if (n <= 0) break;
+            buf.append(tmp, (size_t)n);
+        }
+        if (buf.size() > cl) buf.resize(cl);
+        resp.body = buf;
+        buf.clear();
+        return true;
+    }
+    // No Content-Length: read until EOF.
+    std::string body = buf;
+    buf.clear();
+    char tmp[65536];
+    for (;;) {
+        ssize_t n = socket_recv_some(s, tmp, sizeof(tmp));
+        if (n <= 0) break;
+        body.append(tmp, (size_t)n);
+    }
+    resp.body = std::move(body);
+    return true;
+}
+
+static std::string reason_for(int code) {
+    switch (code) {
+        case 200: return "OK";
+        case 204: return "No Content";
+        case 301: return "Moved Permanently";
+        case 302: return "Found";
+        case 400: return "Bad Request";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 500: return "Internal Server Error";
+        case 502: return "Bad Gateway";
+        default: return "OK";
+    }
+}
+
+static void send_plain(sock_t s, int code, const std::string& reason, const std::string& text) {
+    std::string body = text;
+    std::string out = "HTTP/1.1 " + std::to_string(code) + " " + reason + "\r\n";
+    out += "Content-Type: text/plain; charset=utf-8\r\n";
+    out += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    out += "Connection: close\r\n\r\n";
+    if (code != 101) out += body;
+    socket_write_all(s, out);
+}
+
+// ---------------------------------------------------------------------------
+// global configuration
+// ---------------------------------------------------------------------------
+static std::string PORT_FILE;
+static std::string LISTEN_HOST = "0.0.0.0";
+static int LISTEN_PORT = 9413;
+static int BROWSER_PORT = 0;
+static std::string BROWSER_WS_PATH;
+static long long CONNECT_TIMEOUT_MS = -1;  // -1 = infinite
+static const char* DEFAULT_CPP_PORT = "9413";
+
+// ---------------------------------------------------------------------------
+// downstream WS connection + Client
+// ---------------------------------------------------------------------------
+class WsConn {
+public:
+    explicit WsConn(sock_t s) : sock_(s) {}
+    void send_frame(int opcode, const std::string& payload) {
+        std::string frame = ws_encode_frame(opcode, payload, false);
+        std::lock_guard<std::mutex> lk(mu_);
+        if (closed_.load()) return;
+        if (!socket_write_all(sock_, frame)) closed_.store(true);
+    }
+    void send_text(const std::string& text) { send_frame(0x1, text); }
+    void send_pong(const std::string& payload) { send_frame(0xA, payload); }
+    void send_close(int code, const std::string& reason) {
+        std::string payload;
+        payload.push_back((char)((code >> 8) & 0xFF));
+        payload.push_back((char)(code & 0xFF));
+        payload.append(reason.substr(0, 120));
+        std::string frame = ws_encode_frame(0x8, payload, false);
+        std::lock_guard<std::mutex> lk(mu_);
+        if (closed_.load()) return;
+        closed_.store(true);
+        socket_write_all(sock_, frame);
+#ifdef _WIN32
+        ::shutdown(sock_, SD_BOTH);
+#else
+        ::shutdown(sock_, SHUT_RDWR);
+#endif
+    }
+    void mark_closed() { closed_.store(true); }
+    bool is_closed() const { return closed_.load(); }
+
+private:
+    sock_t sock_;
+    std::mutex mu_;
+    std::atomic<bool> closed_{false};
+};
+
+struct Client {
+    WsConn wsconn;
+    std::string kind;  // "browser" | "page"
+    std::string main_session;
+    std::set<std::string> owned;
+    std::atomic<bool> closed{false};
+
+    Client(sock_t s, std::string k, std::string ms)
+        : wsconn(s), kind(std::move(k)), main_session(std::move(ms)) {}
+
+    void send_json(const Json& j) {
+        if (closed.load()) return;
+        wsconn.send_text(j.dump());
+    }
+};
+
+struct PtrLess {
+    bool operator()(const std::shared_ptr<Client>& a, const std::shared_ptr<Client>& b) const {
+        return a.get() < b.get();
+    }
+};
+
+// ---------------------------------------------------------------------------
+// upstream WS client (daemon -> browser)
+// ---------------------------------------------------------------------------
+class WsUpstream {
+public:
+    WsUpstream(int port, const std::string& path, long long timeout_ms) {
+        s_ = connect_tcp("127.0.0.1", port, timeout_ms);
+        try {
+            handshake(port, path, timeout_ms);
+        } catch (...) {
+            SOCK_CLOSE(s_);
+            s_ = INVALID_SOCK;
+            throw;
+        }
+    }
+    ~WsUpstream() { close(); }
+
+    void send_text(const std::string& text) { send_frame(0x1, text); }
+
+    void send_pong(const std::string& payload) {
+        try { send_frame(0xA, payload); } catch (...) {}
+    }
+
+    bool recv_message(std::string& out) {
+        std::string parts;
+        for (;;) {
+            WsFrame fr;
+            while (ws_try_pop(buf_, fr)) {
+                if (fr.opcode == 0x8) throw std::runtime_error("upstream close frame");
+                if (fr.opcode == 0x9) {
+                    send_pong(fr.payload);
+                    continue;
+                }
+                if (fr.opcode == 0xA) continue;
+                if (fr.opcode == 0x0 || fr.opcode == 0x1 || fr.opcode == 0x2) {
+                    parts += fr.payload;
+                }
+                if (fr.fin) {
+                    out = std::move(parts);
+                    return true;
+                }
+            }
+            char tmp[65536];
+            ssize_t n = socket_recv_some(s_, tmp, sizeof(tmp));
+            if (n <= 0) throw std::runtime_error("upstream connection closed");
+            buf_.append(tmp, (size_t)n);
+        }
+    }
+
+    void close() {
+        if (s_ != INVALID_SOCK) {
+            SOCK_CLOSE(s_);
+            s_ = INVALID_SOCK;
+        }
+    }
+
+private:
+    sock_t s_ = INVALID_SOCK;
+    std::string buf_;
+    std::mutex wmu_;
+    std::atomic<bool> closed_{false};
+
+    void send_frame(int opcode, const std::string& payload) {
+        std::string frame = ws_encode_frame(opcode, payload, true);
+        std::lock_guard<std::mutex> lk(wmu_);
+        if (closed_.load()) throw std::runtime_error("upstream closed");
+        if (!socket_write_all(s_, frame)) {
+            closed_.store(true);
+            throw std::runtime_error("upstream send failed");
+        }
+    }
+
+    void handshake(int port, const std::string& path, long long timeout_ms) {
+        std::string key = base64_encode(random_bytes(16));
+        std::string req = "GET " + path + " HTTP/1.1\r\n";
+        req += "Host: 127.0.0.1:" + std::to_string(port) + "\r\n";
+        req += "Upgrade: websocket\r\n";
+        req += "Connection: Upgrade\r\n";
+        req += "Sec-WebSocket-Key: " + key + "\r\n";
+        req += "Sec-WebSocket-Version: 13\r\n\r\n";
+        if (!socket_write_all(s_, req)) throw std::runtime_error("handshake send failed");
+        std::string head;
+        if (!recv_until_delim(s_, buf_, "\r\n\r\n", timeout_ms, head)) {
+            throw std::runtime_error("handshake timeout/closed");
+        }
+        size_t eol = head.find("\r\n");
+        std::string first = (eol == std::string::npos) ? head : head.substr(0, eol);
+        if (first.find(" 101 ") == std::string::npos) {
+            throw std::runtime_error("handshake failed: " + first.substr(0, 200));
+        }
+        // Verify Sec-WebSocket-Accept if present.
+        std::vector<Header> hs;
+        parse_headers(head, eol == std::string::npos ? head.size() : eol + 2, hs);
+        std::string acc = get_header(hs, "sec-websocket-accept");
+        if (!acc.empty()) {
+            std::string expect = base64_encode(sha1_raw(key + WS_GUID));
+            if (to_lower(trim(acc)) != to_lower(expect)) {
+                throw std::runtime_error("handshake bad accept");
+            }
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Upstream multiplexer
+// ---------------------------------------------------------------------------
+struct Pending {
+    enum Kind { CLIENT, FIRE, INVOKE } kind = FIRE;
+    std::shared_ptr<Client> conn;
+    Json orig_id;
+    std::string wrapped_main;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    Json result;
+    Json error;
+    bool has_error = false;
+};
+
+class Upstream {
+public:
+    Upstream(int port, const std::string& path, long long timeout_ms)
+        : ws_(port, path, timeout_ms) {
+        reader_ = std::thread([this] { reader_loop(); });
+    }
+
+    void add_client(const std::shared_ptr<Client>& conn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        clients_.insert(conn);
+        if (conn->kind == "browser") browser_clients_.insert(conn);
+    }
+
+    void register_client_session(const std::shared_ptr<Client>& conn, const std::string& sid) {
+        std::lock_guard<std::mutex> lk(mu_);
+        register_session_locked(sid, conn);
+    }
+
+    Json invoke(const std::string& method, Json params, long long timeout_ms) {
+        auto p = std::make_shared<Pending>();
+        p->kind = Pending::INVOKE;
+        long long iid;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (closed_.load()) throw std::runtime_error("upstream closed");
+            iid = ++next_id_;
+            pending_[iid] = p;
+        }
+        Json msg = Json::obj();
+        msg.set("id", Json::num(iid));
+        msg.set("method", Json::str(method));
+        msg.set("params", std::move(params));
+        write_ws(msg.dump());
+        std::unique_lock<std::mutex> lk(p->mu);
+        bool ok;
+        if (timeout_ms > 0) {
+            ok = p->cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] { return p->done; });
+        } else {
+            p->cv.wait(lk, [&] { return p->done; });
+            ok = true;
+        }
+        if (!ok) {
+            lk.unlock();
+            std::lock_guard<std::mutex> g(mu_);
+            pending_.erase(iid);
+            throw std::runtime_error(method + " timeout");
+        }
+        if (p->has_error) throw std::runtime_error(method + " -> " + p->error.dump());
+        return p->result.type == Json::OBJ ? p->result : Json::obj();
+    }
+
+    void send_fire(const std::string& method, Json params) {
+        long long iid;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (closed_.load()) return;
+            iid = ++next_id_;
+            auto p = std::make_shared<Pending>();
+            p->kind = Pending::FIRE;
+            pending_[iid] = p;
+        }
+        Json msg = Json::obj();
+        msg.set("id", Json::num(iid));
+        msg.set("method", Json::str(method));
+        msg.set("params", std::move(params));
+        write_ws(msg.dump());
+    }
+
+    void handle_client_text(const std::shared_ptr<Client>& conn, const std::string& raw) {
+        if (conn->closed.load() || closed_.load()) return;
+        Json msg;
+        if (!Json::parse(raw, msg) || !msg.is_obj()) return;
+        const Json* idv = msg.get("id");
+        if (!idv || idv->type == Json::NUL) {
+            write_ws(raw);
+            return;
+        }
+        Json out = msg;
+        long long iid;
+        std::string wrapped;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            iid = ++next_id_;
+            if (conn->kind == "page") {
+                const Json* sv = out.get("sessionId");
+                if (!sv || sv->type == Json::NUL) {
+                    wrapped = conn->main_session;
+                    out.set("sessionId", Json::str(wrapped));
+                }
+            }
+            out.set("id", Json::num(iid));
+            auto p = std::make_shared<Pending>();
+            p->kind = Pending::CLIENT;
+            p->conn = conn;
+            p->orig_id = *idv;
+            p->wrapped_main = wrapped;
+            pending_[iid] = p;
+        }
+        write_ws(out.dump());
+    }
+
+    void cleanup_client(const std::shared_ptr<Client>& conn) {
+        if (conn->closed.exchange(true)) return;
+        std::vector<std::string> owned;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            clients_.erase(conn);
+            browser_clients_.erase(conn);
+            for (auto it = pending_.begin(); it != pending_.end();) {
+                if (it->second->kind == Pending::CLIENT && it->second->conn == conn) {
+                    it = pending_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto it = session_owner_.begin(); it != session_owner_.end();) {
+                if (it->second == conn) {
+                    owned.push_back(it->first);
+                    it = session_owner_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            conn->owned.clear();
+        }
+        if (!closed_.load()) {
+            for (const auto& sid : owned) {
+                Json params = Json::obj();
+                params.set("sessionId", Json::str(sid));
+                send_fire("Target.detachFromTarget", std::move(params));
+            }
+        }
+    }
+
+    [[noreturn]] void dead(const std::string& why) {
+        if (!closed_.exchange(true)) {
+            log_line("[daemon] upstream closed: %s; exiting (never reconnect)", why.c_str());
+            std::vector<std::shared_ptr<Client>> clients;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                for (auto& c : clients_) clients.push_back(c);
+                clients_.clear();
+                browser_clients_.clear();
+                pending_.clear();
+                session_owner_.clear();
+            }
+            for (auto& c : clients) {
+                try { c->wsconn.send_close(1011, "upstream closed"); } catch (...) {}
+            }
+            try { ws_.close(); } catch (...) {}
+        }
+        std::fflush(stdout);
+        std::fflush(stderr);
+        std::_Exit(1);
+    }
+
+private:
+    WsUpstream ws_;
+    std::thread reader_;
+    std::mutex mu_;
+    long long next_id_ = 0;
+    std::unordered_map<long long, std::shared_ptr<Pending>> pending_;
+    std::set<std::shared_ptr<Client>, PtrLess> clients_;
+    std::set<std::shared_ptr<Client>, PtrLess> browser_clients_;
+    std::unordered_map<std::string, std::shared_ptr<Client>> session_owner_;
+    std::atomic<bool> closed_{false};
+
+    void write_ws(const std::string& raw) {
+        if (closed_.load()) return;
+        try {
+            ws_.send_text(raw);
+        } catch (const std::exception& e) {
+            dead(std::string("send failed: ") + e.what());
+        }
+    }
+
+    void register_session_locked(const std::string& sid, const std::shared_ptr<Client>& conn) {
+        if (sid.empty() || !conn) return;
+        session_owner_[sid] = conn;
+        conn->owned.insert(sid);
+    }
+
+    void broadcast_browser(const Json& msg) {
+        std::vector<std::shared_ptr<Client>> targets;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& c : browser_clients_) targets.push_back(c);
+        }
+        for (auto& c : targets) c->send_json(msg);
+    }
+
+    void reader_loop() {
+        try {
+            for (;;) {
+                std::string raw;
+                ws_.recv_message(raw);
+                on_upstream_text(raw);
+            }
+        } catch (const std::exception& e) {
+            dead(std::string("reader error: ") + e.what());
+        } catch (...) {
+            dead("reader error: unknown");
+        }
+    }
+
+    void on_upstream_text(const std::string& raw) {
+        Json msg;
+        if (!Json::parse(raw, msg) || !msg.is_obj()) return;
+        const Json* idv = msg.get("id");
+        if (idv && idv->type != Json::NUL) {
+            if (idv->type != Json::NUM) return;
+            long long iid = idv->as_i64();
+            std::shared_ptr<Pending> p;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = pending_.find(iid);
+                if (it == pending_.end()) return;
+                p = it->second;
+                pending_.erase(it);
+            }
+            if (p->kind == Pending::INVOKE) {
+                {
+                    std::lock_guard<std::mutex> lk(p->mu);
+                    const Json* rv = msg.get("result");
+                    p->result = (rv && rv->is_obj()) ? *rv : Json::obj();
+                    const Json* ev = msg.get("error");
+                    if (ev && ev->type != Json::NUL) {
+                        p->has_error = true;
+                        p->error = *ev;
+                    }
+                    p->done = true;
+                }
+                p->cv.notify_all();
+                return;
+            }
+            if (p->kind == Pending::FIRE) return;
+            auto conn = p->conn;
+            if (!conn || conn->closed.load()) return;
+            Json out = msg;
+            out.set("id", p->orig_id);
+            if (!p->wrapped_main.empty()) {
+                const Json* sv = out.get("sessionId");
+                if (sv && sv->type == Json::STR && sv->s == p->wrapped_main) out.erase("sessionId");
+            }
+            if (!msg.get("error")) {
+                const Json* res = out.get("result");
+                if (res && res->is_obj()) {
+                    const Json* rsid = res->get("sessionId");
+                    if (rsid && rsid->type == Json::STR) {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        register_session_locked(rsid->s, conn);
+                    }
+                }
+            }
+            conn->send_json(out);
+            return;
+        }
+
+        // Event (no id)
+        const Json* mv = msg.get("method");
+        std::string method = (mv && mv->type == Json::STR) ? mv->s : "";
+        Json empty_params = Json::obj();
+        const Json* params = msg.get("params");
+        if (!params || !params->is_obj()) params = &empty_params;
+        const Json* sv = msg.get("sessionId");
+        if (sv && sv->type == Json::STR) {
+            std::string sid = sv->s;
+            std::shared_ptr<Client> owner;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = session_owner_.find(sid);
+                if (it != session_owner_.end()) owner = it->second;
+                if (method == "Target.attachedToTarget") {
+                    const Json* cv = params->get("sessionId");
+                    if (cv && cv->type == Json::STR && owner) register_session_locked(cv->s, owner);
+                } else if (method == "Target.detachedFromTarget") {
+                    const Json* cv = params->get("sessionId");
+                    if (cv && cv->type == Json::STR) {
+                        auto cit = session_owner_.find(cv->s);
+                        if (cit != session_owner_.end()) {
+                            auto oc = cit->second;
+                            session_owner_.erase(cit);
+                            oc->owned.erase(cv->s);
+                        }
+                    }
+                }
+            }
+            if (owner) {
+                if (owner->kind == "page" && sid == owner->main_session) {
+                    Json out = msg;
+                    out.erase("sessionId");
+                    owner->send_json(out);
+                } else {
+                    owner->send_json(msg);
+                }
+            } else {
+                broadcast_browser(msg);
+            }
+            return;
+        }
+
+        // Browser top-level event (no sessionId)
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (method == "Target.attachedToTarget") {
+                const Json* cv = params->get("sessionId");
+                if (cv && cv->type == Json::STR && browser_clients_.size() == 1) {
+                    register_session_locked(cv->s, *browser_clients_.begin());
+                }
+            } else if (method == "Target.detachedFromTarget") {
+                const Json* cv = params->get("sessionId");
+                if (cv && cv->type == Json::STR) {
+                    auto cit = session_owner_.find(cv->s);
+                    if (cit != session_owner_.end()) {
+                        auto oc = cit->second;
+                        session_owner_.erase(cit);
+                        oc->owned.erase(cv->s);
+                    }
+                }
+            }
+        }
+        broadcast_browser(msg);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// HTTP proxy + WS endpoint handlers
+// ---------------------------------------------------------------------------
+static void proxy_http(sock_t client, const HttpRequest& req) {
+    std::string head = req.method + " " + req.target + " HTTP/1.1\r\n";
+    bool has_cl = false;
+    for (const auto& h : req.headers) {
+        std::string kl = to_lower(h.name);
+        if (kl == "host" || kl == "connection" || kl == "proxy-connection" || kl == "keep-alive" ||
+            kl == "transfer-encoding" || kl == "te" || kl == "trailer" || kl == "upgrade" ||
+            kl == "accept-encoding") {
+            continue;
+        }
+        if (kl == "content-length") has_cl = true;
+        head += h.name + ": " + h.value + "\r\n";
+    }
+    head += "Host: 127.0.0.1:" + std::to_string(BROWSER_PORT) + "\r\n";
+    if (!req.body.empty() && !has_cl) {
+        head += "Content-Length: " + std::to_string(req.body.size()) + "\r\n";
+    }
+    head += "Connection: close\r\n\r\n";
+    head += req.body;
+
+    sock_t up = INVALID_SOCK;
+    HttpResponse resp;
+    bool ok = false;
+    std::string err;
+    try {
+        up = connect_tcp("127.0.0.1", BROWSER_PORT, 60000);
+        if (!socket_write_all(up, head)) throw std::runtime_error("write request failed");
+        std::string buf;
+        ok = read_http_response(up, buf, req.method == "HEAD", resp);
+        if (!ok) throw std::runtime_error("bad response");
+    } catch (const std::exception& e) {
+        err = e.what();
+    }
+    if (up != INVALID_SOCK) SOCK_CLOSE(up);
+    if (!ok) {
+        send_plain(client, 502, "Bad Gateway", std::string("upstream debug port error: ") + err);
+        return;
+    }
+
+    std::string fallback_host = "127.0.0.1:" + std::to_string(LISTEN_PORT);
+    std::string req_host = trim(get_header(req.headers, "host"));
+    if (req_host.empty()) req_host = fallback_host;
+    std::string body = resp.body;
+    std::string bp = std::to_string(BROWSER_PORT);
+    replace_all(body, "127.0.0.1:" + bp, req_host);
+    replace_all(body, "localhost:" + bp, req_host);
+    replace_all(body, "[::1]:" + bp, req_host);
+
+    std::string out = "HTTP/1.1 " + std::to_string(resp.status) + " " +
+                      (resp.reason.empty() ? reason_for(resp.status) : resp.reason) + "\r\n";
+    for (const auto& h : resp.headers) {
+        std::string kl = to_lower(h.name);
+        if (kl == "transfer-encoding" || kl == "content-length" || kl == "connection" ||
+            kl == "keep-alive") {
+            continue;
+        }
+        out += h.name + ": " + h.value + "\r\n";
+    }
+    out += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    out += "Connection: close\r\n\r\n";
+    if (req.method != "HEAD") out += body;
+    socket_write_all(client, out);
+}
+
+static void handle_ws(sock_t client, const HttpRequest& req, std::string& leftover,
+                      Upstream* upstream) {
+    std::string key = trim(get_header(req.headers, "sec-websocket-key"));
+    if (key.empty()) {
+        send_plain(client, 400, "Bad Request", "missing Sec-WebSocket-Key");
+        return;
+    }
+    std::string target = req.target;
+    size_t q = target.find_first_of("?#");
+    if (q != std::string::npos) target.resize(q);
+
+    std::string kind;
+    std::string main_session;
+    if (target == BROWSER_WS_PATH) {
+        kind = "browser";
+    } else if (target.rfind("/devtools/page/", 0) == 0 && target.size() > std::strlen("/devtools/page/")) {
+        std::string target_id = url_decode(target.substr(std::strlen("/devtools/page/")));
+        try {
+            Json params = Json::obj();
+            params.set("targetId", Json::str(target_id));
+            params.set("flatten", Json::boolean(true));
+            Json res = upstream->invoke("Target.attachToTarget", std::move(params), 30000);
+            const Json* sv = res.get("sessionId");
+            if (!sv || sv->type != Json::STR || sv->s.empty()) {
+                throw std::runtime_error("attachToTarget returned no sessionId");
+            }
+            main_session = sv->s;
+        } catch (const std::exception& e) {
+            send_plain(client, 404, "Not Found",
+                       "no such target: " + target_id + " (" + e.what() + ")");
+            return;
+        }
+        kind = "page";
+    } else {
+        send_plain(client, 404, "Not Found", "unknown websocket path");
+        return;
+    }
+
+    std::string accept = base64_encode(sha1_raw(key + WS_GUID));
+    std::string hs = "HTTP/1.1 101 Switching Protocols\r\n";
+    hs += "Upgrade: websocket\r\n";
+    hs += "Connection: Upgrade\r\n";
+    hs += "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+    if (!socket_write_all(client, hs)) return;
+
+    auto conn = std::make_shared<Client>(client, kind, main_session);
+    upstream->add_client(conn);
+    if (!main_session.empty()) {
+        // Register the page client's main session before reading its frames.
+        // Use a tiny internal call through handle? Expose via a helper: we register via
+        // invoking add_client plus a special registration below (see Upstream::attach_session).
+    }
+    // NOTE: registration needs Upstream's lock; call register_client_session helper.
+    if (!main_session.empty()) upstream->register_client_session(conn, main_session);
+
+    std::string buf = leftover;
+    std::string parts;
+    for (;;) {
+        try {
+            WsFrame fr;
+            while (ws_try_pop(buf, fr)) {
+                if (fr.opcode == 0x8) {
+                    conn->wsconn.send_close(1000, "");
+                    goto done;
+                }
+                if (fr.opcode == 0x9) {
+                    conn->wsconn.send_pong(fr.payload);
+                    continue;
+                }
+                if (fr.opcode == 0xA) continue;
+                if (fr.opcode == 0x0 || fr.opcode == 0x1 || fr.opcode == 0x2) {
+                    parts += fr.payload;
+                    if (fr.fin) {
+                        std::string raw = std::move(parts);
+                        parts.clear();
+                        upstream->handle_client_text(conn, raw);
+                    }
+                }
+            }
+        } catch (...) {
+            break;
+        }
+        char tmp[65536];
+        ssize_t n = socket_recv_some(client, tmp, sizeof(tmp));
+        if (n <= 0) break;
+        buf.append(tmp, (size_t)n);
+    }
+done:
+    upstream->cleanup_client(conn);
+    SOCK_CLOSE(client);
+}
+
+static void handle_connection(sock_t client, Upstream* upstream) {
+    try {
+        std::string buf;
+        HttpRequest req;
+        if (!read_http_request(client, buf, req)) {
+            SOCK_CLOSE(client);
+            return;
+        }
+        std::string upgrade = to_lower(trim(get_header(req.headers, "upgrade")));
+        if (req.method == "GET" && upgrade == "websocket") {
+            handle_ws(client, req, buf, upstream);
+            return;
+        }
+        proxy_http(client, req);
+    } catch (...) {
+        // swallow connection-level errors
+    }
+    SOCK_CLOSE(client);
+}
+
+// ---------------------------------------------------------------------------
+// config / main
+// ---------------------------------------------------------------------------
+static std::string default_port_file() {
+#ifdef _WIN32
+    const char* base = std::getenv("LOCALAPPDATA");
+    if (!base || !*base) base = std::getenv("USERPROFILE");
+    std::string b = (base && *base) ? base : ".";
+    return b + "\\Microsoft\\Edge\\User Data\\DevToolsActivePort";
+#else
+    const char* home = std::getenv("HOME");
+    std::string b = (home && *home) ? home : ".";
+    return b + "/.config/microsoft-edge/DevToolsActivePort";
+#endif
+}
+
+static long long parse_connect_timeout_env(const char* raw) {
+    if (!raw) return -1;
+    std::string s = to_lower(trim(raw));
+    if (s.empty() || s == "0" || s == "inf" || s == "infinity" || s == "forever" ||
+        s == "never" || s == "none") {
+        return -1;
+    }
+    try {
+        size_t idx = 0;
+        double v = std::stod(s, &idx);
+        if (idx != s.size()) throw std::runtime_error("bad");
+        if (!(v > 0)) return -1;
+        double ms = v * 1000.0;
+        if (ms > 1e12) ms = 1e12;
+        if (ms < 1) ms = 1;
+        return (long long)ms;
+    } catch (...) {
+        log_err_line("[daemon] invalid CDP_CONNECT_TIMEOUT: %s", raw);
+        std::exit(1);
+    }
+}
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        log_err_line("[daemon] WSAStartup failed");
+        return 1;
+    }
+#else
+    signal(SIGPIPE, SIG_IGN);
+#endif
+
+    std::string host;
+    int port = -1;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--host" && i + 1 < argc) {
+            host = argv[++i];
+        } else if (a.rfind("--host=", 0) == 0) {
+            host = a.substr(7);
+        } else if (a == "--port" && i + 1 < argc) {
+            try { port = std::stoi(argv[++i]); } catch (...) { port = -2; }
+        } else if (a.rfind("--port=", 0) == 0) {
+            try { port = std::stoi(a.substr(7)); } catch (...) { port = -2; }
+        } else {
+            log_err_line("usage: %s [--host HOST] [--port PORT]", argv[0]);
+            return 2;
+        }
+    }
+    if (host.empty()) {
+        const char* eh = std::getenv("CDP_DAEMON_HOST");
+        host = (eh && *eh) ? trim(eh) : "";
+        if (host.empty()) host = "0.0.0.0";
+    }
+    if (port == -1) {
+        const char* ep = std::getenv("CDP_DAEMON_PORT");
+        if (ep && *ep) {
+            try { port = std::stoi(trim(ep)); } catch (...) { port = -2; }
+        } else {
+            port = std::stoi(DEFAULT_CPP_PORT);
+        }
+    }
+    if (port < 1 || port > 65535) {
+        log_err_line("[daemon] invalid port");
+        return 2;
+    }
+    LISTEN_HOST = host;
+    LISTEN_PORT = port;
+    const char* pf = std::getenv("CDP_DEVTOOLS_PORT_FILE");
+    PORT_FILE = (pf && *pf) ? std::string(pf) : default_port_file();
+    CONNECT_TIMEOUT_MS = parse_connect_timeout_env(std::getenv("CDP_CONNECT_TIMEOUT"));
+
+    try {
+        std::ifstream f(PORT_FILE);
+        if (!f) throw std::runtime_error("cannot open file");
+        std::vector<std::string> lines;
+        std::string line;
+        while (std::getline(f, line)) {
+            std::string t = trim(line);
+            if (!t.empty()) lines.push_back(t);
+        }
+        if (lines.size() < 2) throw std::runtime_error("missing lines");
+        BROWSER_PORT = std::stoi(lines[0]);
+        if (BROWSER_PORT < 1 || BROWSER_PORT > 65535) throw std::runtime_error("invalid port");
+        BROWSER_WS_PATH = lines[1];
+        if (BROWSER_WS_PATH.empty() || BROWSER_WS_PATH[0] != '/') {
+            throw std::runtime_error("invalid websocket path");
+        }
+    } catch (const std::exception& e) {
+        log_err_line("[daemon] cannot read DevToolsActivePort %s: %s", PORT_FILE.c_str(), e.what());
+        return 1;
+    }
+
+    log_line("[daemon] connecting ws://127.0.0.1:%d%s ...", BROWSER_PORT, BROWSER_WS_PATH.c_str());
+    std::unique_ptr<Upstream> upstream;
+    try {
+        upstream = std::make_unique<Upstream>(BROWSER_PORT, BROWSER_WS_PATH, CONNECT_TIMEOUT_MS);
+    } catch (const std::exception& e) {
+        log_err_line("[daemon] connect failed: %s", e.what());
+        return 1;
+    }
+    log_line("[daemon] connected (never reconnects); listening http://%s:%d (public, anonymous)",
+             LISTEN_HOST.c_str(), LISTEN_PORT);
+
+    sock_t server = INVALID_SOCK;
+    try {
+        server = listen_tcp(LISTEN_HOST, LISTEN_PORT);
+    } catch (const std::exception& e) {
+        log_err_line("[daemon] listen failed: %s", e.what());
+        return 1;
+    }
+
+    for (;;) {
+        sock_t c = ::accept(server, nullptr, nullptr);
+        if (c == INVALID_SOCK) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            continue;
+        }
+        try {
+            std::thread([c, up = upstream.get()] { handle_connection(c, up); }).detach();
+        } catch (...) {
+            SOCK_CLOSE(c);
+        }
+    }
+    return 0;
+}
+
+
