@@ -53,6 +53,15 @@ curl "http://127.0.0.1:9411/cookies"
 curl "http://127.0.0.1:9411/quit"
 ```
 
+### Windows 单文件 exe（GitHub Release 自动构建）
+
+`.github/workflows/release.yml` 在 GitHub Release 发布时（`release: published`）于 `windows-latest` 上用 PyInstaller（Python 3.8，onefile）把 `python/cdp_daemon.py` 打包为 `edge-cdp-daemon.exe`，随后校验体积（超过 20 MB 直接失败）、对编译产物跑完整的 `tests/ws_smoke.py` 冒烟，最后附加到该 Release 的 assets。也支持 `workflow_dispatch` 手动触发（产物在 Actions artifacts，不发布 Release）。
+
+- 单文件、运行时零依赖（目标机器不需要安装 Python）
+- 体积约 6.2 MB
+- 参数与环境变量和 `python python/cdp_daemon.py` 完全一致：`edge-cdp-daemon.exe --port 9411 ...`
+- 不在本地构建 exe，仅在 GitHub Actions 上编译产出
+
 ### 开启 `0.0.0.0`（WSL2 / Docker / 局域网访问）
 
 默认仅监听 `127.0.0.1`。如需跨容器或局域网调用，可通过 `--public`（或 `--listen-all` / `--host 0.0.0.0`）开启，并搭配 `--token`：

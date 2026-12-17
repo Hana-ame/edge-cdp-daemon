@@ -25,7 +25,7 @@ jobs:
         run: python -m pip install --disable-pip-version-check pyinstaller==6.11.1
 
       - name: Build single-file exe
-        run: pyinstaller --noconfirm --clean --onefile --name edge-cdp-daemon python/cdp_daemon.py
+        run: pyinstaller --noconfirm --clean --onefile --name edge-cdp-daemon --hidden-import encodings.idna python/cdp_daemon.py
 
       - name: Report size (must stay under 20MB, ideally under 10MB)
         shell: pwsh
