@@ -10,7 +10,12 @@
           WebSocket 端点，消息格式与定义与浏览器完全一致（支持多个客户端）。
 
 特性：
-  - 公开、匿名：不设 token、IP 白名单或任何鉴权；默认监听 0.0.0.0；
+  - 仅绑定 127.0.0.1；校验 Host 必须为回环地址（否则 421）；任何带 Origin 的请求直接 403；
+  - 默认启用 256-bit 随机 Bearer Token 鉴权（--token / CDP_DAEMON_TOKEN 可指定固定值）；
+  - --log <path> 输出仅含元数据的 JSONL 审计日志；
+  - 拦截 Browser.close（本地返回 {}）；客户端断开自动 detach 其 session 并销毁其创建的 BrowserContext；
+  - --no-focus 给 Target.createTarget 注入 background:true，并屏蔽 Target.activateTarget / Page.bringToFront；
+  - WebSocket 单帧/单消息上限 128 MB；
   - 与浏览器的 WebSocket 只在启动时连一次，永远不重连；上游断开即退出。
 
 前置：
@@ -19,18 +24,21 @@
 
 用法：
   python cdp_daemon.py
-  python cdp_daemon.py --host 127.0.0.1 --port 9411
-  curl "http://127.0.0.1:9411/json/version"
+  python cdp_daemon.py --port 9411
+  curl -H "Authorization: Bearer <token>" "http://127.0.0.1:9411/json/version"
 
 环境变量（命令行 flag 优先级高于环境变量）：
-  CDP_DAEMON_HOST         监听地址，默认 0.0.0.0（--host）
   CDP_DAEMON_PORT         监听端口，默认 9411（--port）
+  CDP_DAEMON_TOKEN        Bearer Token，默认每次启动随机生成 256-bit hex（--token）
+  CDP_DAEMON_LOG          仅元数据 JSONL 审计日志路径（--log）
+  CDP_DAEMON_NO_FOCUS     1/true 等价于 --no-focus
   CDP_DEVTOOLS_PORT_FILE  DevToolsActivePort 文件路径，默认 Edge 稳定版默认目录
   CDP_CONNECT_TIMEOUT     握手等待人工确认的秒数，默认 0 = 永久等待（不超时）；>0 才限时
 """
 import argparse
 import base64
 import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -41,6 +49,7 @@ import struct
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
@@ -86,37 +95,124 @@ def _parse_connect_timeout(raw):
     return v if v > 0 else None
 
 
+def _env_truthy(raw):
+    return (raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _parse_config(argv=None):
     p = argparse.ArgumentParser(
         prog="cdp_daemon.py",
-        description="把已授权的 Edge/Chrome 调试 WebSocket 原样暴露为标准 CDP 接口（公开、匿名、从不重连）",
+        description="把已授权的 Edge/Chrome 调试 WebSocket 原样暴露为标准 CDP 接口（仅回环 + Bearer Token，从不重连）",
     )
-    p.add_argument("--host", default=None,
-                   help="监听地址（默认 0.0.0.0；覆盖 CDP_DAEMON_HOST）")
     p.add_argument("--port", type=int, default=None,
-                   help="监听端口（默认 9411 或 CDP_DAEMON_PORT）")
+                   help="监听端口（默认 9411 或 CDP_DAEMON_PORT；始终仅绑定 127.0.0.1）")
+    p.add_argument("--token", default=None,
+                   help="Bearer 鉴权令牌（默认随机生成 256-bit hex；覆盖 CDP_DAEMON_TOKEN）")
+    p.add_argument("--log", default=None,
+                   help="仅记录元数据的 JSONL 审计日志文件路径（覆盖 CDP_DAEMON_LOG）")
+    p.add_argument("--no-focus", action="store_true",
+                   help="为新标签页注入 background:true，并屏蔽 Target.activateTarget / Page.bringToFront")
     args = p.parse_args(argv)
-    host = args.host.strip() if args.host is not None else (os.environ.get("CDP_DAEMON_HOST", "").strip() or "0.0.0.0")
     port = args.port if args.port is not None else int(os.environ.get("CDP_DAEMON_PORT", "9411"))
     if not (1 <= port <= 65535):
         p.error(f"无效端口: {port}")
+    token = args.token.strip() if args.token is not None else (os.environ.get("CDP_DAEMON_TOKEN", "").strip())
+    if not token:
+        token = os.urandom(32).hex()  # 256-bit random Bearer token
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) > 0x7e for ch in token):
+        p.error("无效 token：只能包含可见 ASCII 字符且不能含空白")
+    log_path = args.log if args.log is not None else os.environ.get("CDP_DAEMON_LOG", "")
+    log_path = log_path.strip() or None
+    no_focus = bool(args.no_focus) or _env_truthy(os.environ.get("CDP_DAEMON_NO_FOCUS"))
     return {
         "port_file": os.environ.get("CDP_DEVTOOLS_PORT_FILE", DEFAULT_PORT_FILE),
-        "host": host,
         "port": port,
+        "token": token,
+        "log": log_path,
+        "no_focus": no_focus,
         "connect_timeout": _parse_connect_timeout(os.environ.get("CDP_CONNECT_TIMEOUT")),
     }
 
 
 PORT_FILE = os.environ.get("CDP_DEVTOOLS_PORT_FILE", DEFAULT_PORT_FILE)
-LISTEN_HOST = "0.0.0.0"
+LISTEN_HOST = "127.0.0.1"
 LISTEN_PORT = int(os.environ.get("CDP_DAEMON_PORT", "9411"))
 BROWSER_PORT = 0
 BROWSER_WS_PATH = ""
 CONNECT_TIMEOUT = _parse_connect_timeout(os.environ.get("CDP_CONNECT_TIMEOUT"))
+AUTH_TOKEN = ""
+AUDIT_LOG_PATH = None
+NO_FOCUS = False
+AUDIT_LOCK = threading.Lock()
 upstream = None
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+MAX_WS_FRAME = 128 * 1024 * 1024
+MAX_WS_MESSAGE = 128 * 1024 * 1024
+
+
+def _utc_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _audit(event, **fields):
+    """仅记录元数据的 JSONL 审计日志；绝不写入 token、请求/响应体或 CDP params。"""
+    if not AUDIT_LOG_PATH:
+        return
+    rec = {"ts": _utc_iso(), "event": event}
+    rec.update(fields)
+    line = json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with AUDIT_LOCK:
+        try:
+            with open(AUDIT_LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(line)
+        except OSError:
+            pass
+
+
+def _path_only(target):
+    return (target or "").split("?", 1)[0].split("#", 1)[0]
+
+
+def _is_loopback_host(value):
+    """Host 头必须是回环地址（可带端口）：127.0.0.1 / localhost / [::1]。"""
+    if not value:
+        return False
+    h = value.strip().lower()
+    if not h or any(ch.isspace() for ch in h):
+        return False
+    if h.startswith("["):
+        end = h.find("]")
+        if end < 0:
+            return False
+        name, rest = h[1:end], h[end + 1:]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return False
+        return name == "::1"
+    if h.count(":") > 1:
+        return False
+    if ":" in h:
+        name, port_s = h.rsplit(":", 1)
+        if not port_s.isdigit():
+            return False
+        try:
+            if not (1 <= int(port_s) <= 65535):
+                return False
+        except ValueError:
+            return False
+    else:
+        name = h
+    return name in ("127.0.0.1", "localhost")
+
+
+def _bearer_ok(header_value):
+    if not header_value:
+        return False
+    parts = header_value.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return False
+    return hmac.compare_digest(parts[1].strip(), AUTH_TOKEN)
 
 
 class WS:
@@ -191,6 +287,8 @@ class WS:
                 return None
             n = struct.unpack(">Q", b[2:10])[0]
             idx = 10
+        if n > MAX_WS_FRAME:
+            raise ConnectionError("ws frame too large")
         if len(b) < idx + n:
             return None
         payload = b[idx:idx + n]
@@ -219,6 +317,8 @@ class WS:
                     continue
                 if opcode in (0x0, 0x1, 0x2):
                     parts.append(payload)
+                    if sum(len(p) for p in parts) > MAX_WS_MESSAGE:
+                        raise ConnectionError("ws message too large")
                 if fin:
                     return b"".join(parts).decode("utf-8", "replace")
             if deadline is None:
@@ -259,6 +359,8 @@ def _ws_parse_frame(buf):
             return None
         n = struct.unpack(">Q", buf[2:10])[0]
         idx = 10
+    if n > MAX_WS_FRAME:
+        raise ValueError("ws frame too large")
     mask = None
     if masked:
         if len(buf) < idx + 4:
@@ -329,11 +431,13 @@ class WSConn:
 class Client:
     """一个下游 CDP 客户端连接：browser 级（共享上游顶层通道）或 page 级（独占一个 session）。"""
 
-    def __init__(self, wsconn, kind, main_session=None):
+    def __init__(self, wsconn, kind, main_session=None, remote=""):
         self.wsconn = wsconn
         self.kind = kind  # "browser" | "page"
         self.main_session = main_session
+        self.remote = remote or ""
         self.owned = set()  # 归属本客户端的 sessionId 集合
+        self.contexts = set()  # 本客户端通过 Target.createBrowserContext 创建的 contextId
         self.closed = False
 
     def send_json(self, obj):
@@ -450,9 +554,15 @@ class Upstream:
             for sid in owned:
                 self.session_owner.pop(sid, None)
             conn.owned.clear()
+            contexts = list(conn.contexts)
+            conn.contexts.clear()
         if not self.closed:
             for sid in owned:
                 self.send_fire("Target.detachFromTarget", {"sessionId": sid})
+            for cid in contexts:
+                self.send_fire("Target.disposeBrowserContext", {"browserContextId": cid})
+        _audit("ws_close", remote=conn.remote, kind=conn.kind,
+               sessions_detached=len(owned), contexts_disposed=len(contexts))
 
     def _broadcast_browser(self, msg):
         with self.lock:
@@ -485,13 +595,19 @@ class Upstream:
             out["id"] = p["orig_id"]
             if p.get("wrapped_main") and out.get("sessionId") == p["wrapped_main"]:
                 out.pop("sessionId", None)
-            if "error" not in msg:
+            if not msg.get("error"):
                 result = out.get("result")
                 if isinstance(result, dict):
                     rsid = result.get("sessionId")
                     if isinstance(rsid, str):
                         with self.lock:
                             self._register_session(rsid, conn)
+                    if p.get("method") == "Target.createBrowserContext":
+                        cid = result.get("browserContextId")
+                        if isinstance(cid, str) and cid:
+                            with self.lock:
+                                if not conn.closed:
+                                    conn.contexts.add(cid)
             conn.send_json(out)
             return
 
@@ -550,7 +666,45 @@ class Upstream:
             # CDP 客户端不会发事件；原样透传（保持透明）
             self._write_ws(raw)
             return
+        method = msg.get("method") if isinstance(msg.get("method"), str) else ""
+        orig_id = msg.get("id")
+        orig_sid = msg.get("sessionId")
+        _audit("cdp_request", remote=conn.remote, kind=conn.kind, method=method)
+
+        def local_reply(reason):
+            _audit("cdp_blocked", remote=conn.remote, kind=conn.kind,
+                   method=method, reason=reason)
+            resp = {"id": orig_id, "result": {}}
+            if orig_sid is not None:
+                resp["sessionId"] = orig_sid
+            conn.send_json(resp)
+
+        # 防误操作：脚本退出时常用 Browser.close，本地吞掉，绝不转发给日常浏览器。
+        if method == "Browser.close":
+            local_reply("browser_close")
+            return
+        # 防打扰：--no-focus 屏蔽抢焦点命令。
+        if NO_FOCUS and method in ("Target.activateTarget", "Page.bringToFront"):
+            local_reply("no_focus")
+            return
+
         out = dict(msg)
+        # 防打扰：--no-focus 为新标签页强制注入 background:true。
+        if NO_FOCUS and method == "Target.createTarget":
+            params = out.get("params")
+            new_params = dict(params) if isinstance(params, dict) else {}
+            new_params["background"] = True
+            out["params"] = new_params
+            _audit("cdp_rewrite", remote=conn.remote, kind=conn.kind,
+                   method=method, param="background")
+        # 客户端主动销毁 context 时从待清理集合移除；断开时只清理它自己创建的 context。
+        if method == "Target.disposeBrowserContext":
+            params = out.get("params")
+            if isinstance(params, dict):
+                cid = params.get("browserContextId")
+                if isinstance(cid, str):
+                    with self.lock:
+                        conn.contexts.discard(cid)
         with self.lock:
             self.next_id += 1
             iid = self.next_id
@@ -559,7 +713,8 @@ class Upstream:
                 wrapped_main = conn.main_session
                 out["sessionId"] = wrapped_main
             out["id"] = iid
-            self.pending[iid] = {"conn": conn, "orig_id": msg.get("id"), "wrapped_main": wrapped_main}
+            self.pending[iid] = {"conn": conn, "orig_id": orig_id,
+                                 "wrapped_main": wrapped_main, "method": method}
         self._write_ws(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
 
 
@@ -589,17 +744,45 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def _plain(self, code, text):
+    def _audit_http(self, status, reason=None):
+        fields = dict(remote=self.client_address[0], method=getattr(self, "command", ""),
+                      path=_path_only(getattr(self, "path", "")), status=status)
+        if reason:
+            fields["reason"] = reason
+        _audit("http", **fields)
+
+    def _plain(self, code, text, extra_headers=None, reason=None):
         body = text.encode("utf-8")
         try:
             self.send_response(code)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
         except OSError:
             pass
+        self._audit_http(code, reason=reason)
+
+    def _security_check(self):
+        # 无条件拒绝任何带 Origin 头的请求（防网页跨站劫持 / CSRF WebSocket）。
+        if self.headers.get("Origin") is not None:
+            self._plain(403, "cross-origin request forbidden: Origin header is not allowed",
+                        reason="origin_header")
+            return False
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1 or not _is_loopback_host(hosts[0]):
+            self._plain(421, "misdirected request: Host must be a loopback address",
+                        reason="non_loopback_host")
+            return False
+        auths = self.headers.get_all("Authorization") or []
+        if len(auths) != 1 or not _bearer_ok(auths[0]):
+            self._plain(401, "unauthorized: Bearer token required",
+                        extra_headers={"WWW-Authenticate": "Bearer"}, reason="unauthorized")
+            return False
+        return True
 
     def _proxy_http(self):
         """透明代理到浏览器调试 HTTP 端口；仅把响应里的 WebSocket/调试 URL 改写到本机地址。"""
@@ -612,7 +795,8 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in self.headers.items():
             kl = k.lower()
             if kl in ("host", "connection", "proxy-connection", "keep-alive",
-                      "transfer-encoding", "te", "trailer", "upgrade", "accept-encoding"):
+                      "transfer-encoding", "te", "trailer", "upgrade", "accept-encoding",
+                      "authorization"):
                 continue
             headers[k] = v
         headers["Host"] = f"127.0.0.1:{BROWSER_PORT}"
@@ -650,29 +834,44 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(rewritten)
         except OSError:
             pass
+        self._audit_http(status)
 
-    # ---- HTTP 方法：全部透明代理（浏览器调试端口有的接口这里都有，没有的也没有） ----
+    # ---- HTTP 方法：统一安全门禁后全部透明代理（浏览器调试端口有的接口这里都有，没有的也没有） ----
     def do_GET(self):
+        if not self._security_check():
+            return
         if self.headers.get("Upgrade", "").strip().lower() == "websocket":
             return self.handle_ws()
         self._proxy_http()
 
     def do_HEAD(self):
+        if not self._security_check():
+            return
         self._proxy_http()
 
     def do_POST(self):
+        if not self._security_check():
+            return
         self._proxy_http()
 
     def do_PUT(self):
+        if not self._security_check():
+            return
         self._proxy_http()
 
     def do_PATCH(self):
+        if not self._security_check():
+            return
         self._proxy_http()
 
     def do_DELETE(self):
+        if not self._security_check():
+            return
         self._proxy_http()
 
     def do_OPTIONS(self):
+        if not self._security_check():
+            return
         self._proxy_http()
 
     # ---- WebSocket：标准 CDP 端点 ----
@@ -709,11 +908,14 @@ class Handler(BaseHTTPRequestHandler):
                 f"Sec-WebSocket-Accept: {acc}\r\n\r\n").encode())
             self.wfile.flush()
             self.close_connection = True
-            conn = Client(WSConn(self.connection), kind, main_session)
+            conn = Client(WSConn(self.connection), kind, main_session,
+                          remote=self.client_address[0])
             upstream.add_client(conn)
             if main_session:
                 with upstream.lock:
                     upstream._register_session(main_session, conn)
+            _audit("ws_open", remote=self.client_address[0], kind=kind,
+                   path=_path_only(self.path), status=101)
             self._read_client_ws(conn)
         except Exception:  # noqa: BLE001
             pass
@@ -723,6 +925,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _read_client_ws(self, conn):
         parts = []
+        parts_size = 0
         buf = b""
         while not conn.closed:
             try:
@@ -733,7 +936,11 @@ class Handler(BaseHTTPRequestHandler):
                 break
             buf += chunk
             while True:
-                fr = _ws_parse_frame(buf)
+                try:
+                    fr = _ws_parse_frame(buf)
+                except ValueError:
+                    conn.wsconn.close(1009, "message too big")
+                    return
                 if fr is None:
                     break
                 fin, opcode, payload, buf = fr
@@ -747,19 +954,35 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 if opcode in (0x0, 0x1, 0x2):
                     parts.append(payload)
+                    parts_size += len(payload)
+                    if parts_size > MAX_WS_MESSAGE:
+                        conn.wsconn.close(1009, "message too big")
+                        return
                     if fin:
                         raw = b"".join(parts).decode("utf-8", "replace")
                         parts.clear()
+                        parts_size = 0
                         upstream.handle_client_text(conn, raw)
 
 
 def main():
-    global PORT_FILE, LISTEN_HOST, LISTEN_PORT, BROWSER_PORT, BROWSER_WS_PATH, CONNECT_TIMEOUT, upstream
+    global PORT_FILE, LISTEN_HOST, LISTEN_PORT, BROWSER_PORT, BROWSER_WS_PATH, CONNECT_TIMEOUT
+    global AUTH_TOKEN, AUDIT_LOG_PATH, NO_FOCUS, upstream
     cfg = _parse_config()
     PORT_FILE = cfg["port_file"]
-    LISTEN_HOST = cfg["host"]
+    LISTEN_HOST = "127.0.0.1"
     LISTEN_PORT = cfg["port"]
     CONNECT_TIMEOUT = cfg["connect_timeout"]
+    AUTH_TOKEN = cfg["token"]
+    AUDIT_LOG_PATH = cfg["log"]
+    NO_FOCUS = cfg["no_focus"]
+    if AUDIT_LOG_PATH:
+        try:
+            with open(AUDIT_LOG_PATH, "a", encoding="utf-8"):
+                pass
+        except OSError as e:  # noqa: BLE001
+            _log_err(f"[daemon] cannot open audit log {AUDIT_LOG_PATH}: {e}")
+            sys.exit(1)
 
     try:
         with open(PORT_FILE, encoding="utf-8") as f:
@@ -779,9 +1002,12 @@ def main():
         _log_err(f"[daemon] connect failed: {type(e).__name__}: {e}")
         sys.exit(1)
 
+    _log(f"[daemon] bearer token: {AUTH_TOKEN}")
+    _audit("startup", listen=f"http://{LISTEN_HOST}:{LISTEN_PORT}", auth="bearer",
+           no_focus=NO_FOCUS)
     _log(
         f"[daemon] connected (never reconnects); listening http://{LISTEN_HOST}:{LISTEN_PORT} "
-        "(public, anonymous)"
+        "(loopback only, Bearer auth required)"
     )
     try:
         QuietHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler).serve_forever()

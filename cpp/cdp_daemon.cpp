@@ -1,8 +1,8 @@
 // edge-cdp-daemon (C++17, zero external dependencies, single file)
 //
 // Transparent CDP proxy: exposes exactly the browser debugging HTTP + WS
-// interface, public and anonymous, and connects to the browser WS exactly once
-// (never reconnects; exits when upstream closes).
+// interface, loopback-only with Bearer token auth, and connects to the browser
+// WS exactly once (never reconnects; exits when upstream closes).
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -11,6 +11,10 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <bcrypt.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "bcrypt.lib")
+#endif
 using sock_t = SOCKET;
 #define INVALID_SOCK INVALID_SOCKET
 #define SOCK_CLOSE ::closesocket
@@ -42,6 +46,7 @@ using sock_t = int;
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -205,6 +210,18 @@ static int wait_socket(sock_t s, bool for_write, long long timeout_ms) {
 static long long now_ms() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+static std::string sockaddr_to_ip(const sockaddr_storage& ss) {
+    char host[NI_MAXHOST] = {0};
+    int len = 0;
+    if (ss.ss_family == AF_INET) len = (int)sizeof(sockaddr_in);
+    else if (ss.ss_family == AF_INET6) len = (int)sizeof(sockaddr_in6);
+    else return "";
+    if (getnameinfo((const sockaddr*)&ss, len, host, sizeof(host), nullptr, 0, NI_NUMERICHOST) != 0) return "";
+    std::string h(host);
+    if (h.rfind("::ffff:", 0) == 0) h = h.substr(7);
+    return h;
 }
 
 static sock_t connect_tcp(const std::string& host, int port, long long timeout_ms) {
@@ -394,6 +411,23 @@ static std::string base64_encode(const std::string& in) {
 
 static std::string random_bytes(size_t n) {
     std::string out(n, '\0');
+#ifdef _WIN32
+    if (BCryptGenRandom(nullptr, (PUCHAR)&out[0], (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) {
+        return out;
+    }
+#else
+    int fd = ::open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        size_t got = 0;
+        while (got < n) {
+            long long r = (long long)::read(fd, &out[got], n - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        ::close(fd);
+        if (got == n) return out;
+    }
+#endif
     try {
         std::random_device rd;
         for (size_t i = 0; i < n; ++i) out[i] = (char)(rd() & 0xFF);
@@ -403,6 +437,17 @@ static std::string random_bytes(size_t n) {
             out[i] = (char)(((unsigned)std::chrono::steady_clock::now().time_since_epoch().count() +
                              ctr.fetch_add(1) * 1315423911u) >> (i % 8 * 8));
         }
+    }
+    return out;
+}
+
+static std::string hex_encode(const std::string& raw) {
+    static const char* digits = "0123456789abcdef";
+    std::string out;
+    out.reserve(raw.size() * 2);
+    for (unsigned char c : raw) {
+        out.push_back(digits[c >> 4]);
+        out.push_back(digits[c & 0x0F]);
     }
     return out;
 }
@@ -689,6 +734,116 @@ struct Json {
 };
 
 // ---------------------------------------------------------------------------
+// security / audit configuration helpers
+// ---------------------------------------------------------------------------
+static const size_t MAX_WS_FRAME = 128u * 1024u * 1024u;
+static const size_t MAX_WS_MESSAGE = 128u * 1024u * 1024u;
+static std::string AUTH_TOKEN;
+static std::string AUDIT_LOG_PATH;
+static bool NO_FOCUS = false;
+static std::mutex AUDIT_MUTEX;
+
+struct WsTooLargeException : std::runtime_error {
+    WsTooLargeException() : std::runtime_error("ws message too large") {}
+};
+
+static std::string utc_iso() {
+    std::time_t t = std::time(nullptr);
+    std::tm tm{};
+#ifdef _WIN32
+    gmtime_s(&tm, &t);
+#else
+    gmtime_r(&t, &tm);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm);
+    return std::string(buf);
+}
+
+// Metadata-only JSONL audit log: never write token, headers, bodies or CDP params.
+static void audit_event(const std::string& event, Json fields) {
+    if (AUDIT_LOG_PATH.empty()) return;
+    Json rec = Json::obj();
+    rec.set("ts", Json::str(utc_iso()));
+    rec.set("event", Json::str(event));
+    if (fields.is_obj()) {
+        for (const auto& kv : fields.o) rec.set(kv.first, kv.second);
+    }
+    std::string line = rec.dump() + "\n";
+    std::lock_guard<std::mutex> lk(AUDIT_MUTEX);
+    std::ofstream f(AUDIT_LOG_PATH, std::ios::app | std::ios::binary);
+    if (f) {
+        f.write(line.data(), (std::streamsize)line.size());
+        f.flush();
+    }
+}
+
+static std::string strip_query(const std::string& target) {
+    size_t pos = target.find_first_of("?#");
+    return pos == std::string::npos ? target : target.substr(0, pos);
+}
+
+static bool is_loopback_host(const std::string& value) {
+    std::string h = to_lower(trim(value));
+    if (h.empty()) return false;
+    for (char c : h) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') return false;
+    }
+    if (h[0] == '[') {
+        size_t end = h.find(']');
+        if (end == std::string::npos) return false;
+        std::string name = h.substr(1, end - 1);
+        std::string rest = h.substr(end + 1);
+        if (!rest.empty()) {
+            if (rest.size() < 2 || rest[0] != ':') return false;
+            for (size_t i = 1; i < rest.size(); ++i) {
+                if (rest[i] < '0' || rest[i] > '9') return false;
+            }
+            try {
+                int p = std::stoi(rest.substr(1));
+                if (p < 1 || p > 65535) return false;
+            } catch (...) { return false; }
+        }
+        return name == "::1";
+    }
+    size_t colon = h.find(':');
+    if (colon != std::string::npos) {
+        if (h.find(':', colon + 1) != std::string::npos) return false;
+        std::string name = h.substr(0, colon);
+        std::string ps = h.substr(colon + 1);
+        if (ps.empty()) return false;
+        for (char c : ps) {
+            if (c < '0' || c > '9') return false;
+        }
+        try {
+            int p = std::stoi(ps);
+            if (p < 1 || p > 65535) return false;
+        } catch (...) { return false; }
+        return name == "127.0.0.1" || name == "localhost";
+    }
+    return h == "127.0.0.1" || h == "localhost";
+}
+
+static bool constant_time_eq(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= (unsigned char)(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+static bool bearer_ok(const std::string& header_value) {
+    std::string h = trim(header_value);
+    if (h.size() < 7) return false;
+    std::string scheme = to_lower(h.substr(0, 6));
+    if (scheme != "bearer") return false;
+    if (h[6] != ' ' && h[6] != '\t') return false;
+    std::string got = trim(h.substr(7));
+    return constant_time_eq(got, AUTH_TOKEN);
+}
+
+// ---------------------------------------------------------------------------
 // WebSocket framing helpers
 // ---------------------------------------------------------------------------
 struct WsFrame {
@@ -748,7 +903,7 @@ static bool ws_try_pop(std::string& buf, WsFrame& out) {
         for (int i = 0; i < 8; ++i) len = (len << 8) | (unsigned char)buf[2 + i];
         idx = 10;
     }
-    if (len > (uint64_t)256 * 1024 * 1024) throw std::runtime_error("ws frame too large");
+    if (len > (uint64_t)MAX_WS_FRAME) throw WsTooLargeException();
     unsigned char mask[4] = {0, 0, 0, 0};
     if (masked) {
         if (buf.size() < idx + 4) return false;
@@ -951,30 +1106,82 @@ static std::string reason_for(int code) {
         case 301: return "Moved Permanently";
         case 302: return "Found";
         case 400: return "Bad Request";
+        case 401: return "Unauthorized";
         case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
+        case 421: return "Misdirected Request";
         case 500: return "Internal Server Error";
         case 502: return "Bad Gateway";
         default: return "OK";
     }
 }
 
-static void send_plain(sock_t s, int code, const std::string& reason, const std::string& text) {
+static void send_plain(sock_t s, int code, const std::string& reason, const std::string& text,
+                       const std::string& extra_headers = "") {
     std::string body = text;
     std::string out = "HTTP/1.1 " + std::to_string(code) + " " + reason + "\r\n";
     out += "Content-Type: text/plain; charset=utf-8\r\n";
     out += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    out += extra_headers;
     out += "Connection: close\r\n\r\n";
     if (code != 101) out += body;
     socket_write_all(s, out);
+}
+
+static void audit_http_req(const std::string& remote, const std::string& method,
+                           const std::string& target, int status, const std::string& reason = "") {
+    Json f = Json::obj();
+    f.set("remote", Json::str(remote));
+    f.set("method", Json::str(method));
+    f.set("path", Json::str(strip_query(target)));
+    f.set("status", Json::num((long long)status));
+    if (!reason.empty()) f.set("reason", Json::str(reason));
+    audit_event("http", f);
+}
+
+struct SecurityReject {
+    int status = 0;
+    std::string message;
+    std::string reason;
+    std::string extra_headers;
+};
+
+static int count_header(const std::vector<Header>& hs, const std::string& lower_name) {
+    int n = 0;
+    for (const auto& h : hs) if (to_lower(h.name) == lower_name) ++n;
+    return n;
+}
+
+static bool security_check(const HttpRequest& req, SecurityReject& rej) {
+    // Unconditionally reject any request carrying an Origin header (HTTP or WS).
+    if (count_header(req.headers, "origin") > 0) {
+        rej.status = 403;
+        rej.message = "cross-origin request forbidden: Origin header is not allowed";
+        rej.reason = "origin_header";
+        return false;
+    }
+    if (count_header(req.headers, "host") != 1 || !is_loopback_host(get_header(req.headers, "host"))) {
+        rej.status = 421;
+        rej.message = "misdirected request: Host must be a loopback address";
+        rej.reason = "non_loopback_host";
+        return false;
+    }
+    if (count_header(req.headers, "authorization") != 1 || !bearer_ok(get_header(req.headers, "authorization"))) {
+        rej.status = 401;
+        rej.message = "unauthorized: Bearer token required";
+        rej.reason = "unauthorized";
+        rej.extra_headers = "WWW-Authenticate: Bearer\r\n";
+        return false;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
 // global configuration
 // ---------------------------------------------------------------------------
 static std::string PORT_FILE;
-static std::string LISTEN_HOST = "0.0.0.0";
+static std::string LISTEN_HOST = "127.0.0.1";
 static int LISTEN_PORT = 9413;
 static int BROWSER_PORT = 0;
 static std::string BROWSER_WS_PATH;
@@ -1024,11 +1231,13 @@ struct Client {
     WsConn wsconn;
     std::string kind;  // "browser" | "page"
     std::string main_session;
+    std::string remote;
     std::set<std::string> owned;
+    std::set<std::string> contexts;  // BrowserContexts created by this client
     std::atomic<bool> closed{false};
 
-    Client(sock_t s, std::string k, std::string ms)
-        : wsconn(s), kind(std::move(k)), main_session(std::move(ms)) {}
+    Client(sock_t s, std::string k, std::string ms, std::string rem)
+        : wsconn(s), kind(std::move(k)), main_session(std::move(ms)), remote(std::move(rem)) {}
 
     void send_json(const Json& j) {
         if (closed.load()) return;
@@ -1077,6 +1286,7 @@ public:
                 }
                 if (fr.opcode == 0xA) continue;
                 if (fr.opcode == 0x0 || fr.opcode == 0x1 || fr.opcode == 0x2) {
+                    if (parts.size() + fr.payload.size() > MAX_WS_MESSAGE) throw WsTooLargeException();
                     parts += fr.payload;
                 }
                 if (fr.fin) {
@@ -1153,6 +1363,7 @@ struct Pending {
     std::shared_ptr<Client> conn;
     Json orig_id;
     std::string wrapped_main;
+    std::string method;
 
     std::mutex mu;
     std::condition_variable cv;
@@ -1239,7 +1450,64 @@ public:
             write_ws(raw);
             return;
         }
+        const Json* mv = msg.get("method");
+        std::string method = (mv && mv->type == Json::STR) ? mv->s : "";
+        {
+            Json f = Json::obj();
+            f.set("remote", Json::str(conn->remote));
+            f.set("kind", Json::str(conn->kind));
+            f.set("method", Json::str(method));
+            audit_event("cdp_request", f);
+        }
+        auto local_reply = [&](const std::string& reason) {
+            Json bf = Json::obj();
+            bf.set("remote", Json::str(conn->remote));
+            bf.set("kind", Json::str(conn->kind));
+            bf.set("method", Json::str(method));
+            bf.set("reason", Json::str(reason));
+            audit_event("cdp_blocked", bf);
+            Json resp = Json::obj();
+            resp.set("id", *idv);
+            resp.set("result", Json::obj());
+            const Json* sv = msg.get("sessionId");
+            if (sv && sv->type != Json::NUL) resp.set("sessionId", *sv);
+            conn->send_json(resp);
+        };
+        // Safety: scripts often call Browser.close on exit; swallow it locally.
+        if (method == "Browser.close") {
+            local_reply("browser_close");
+            return;
+        }
+        // --no-focus: block focus-stealing commands locally.
+        if (NO_FOCUS && (method == "Target.activateTarget" || method == "Page.bringToFront")) {
+            local_reply("no_focus");
+            return;
+        }
         Json out = msg;
+        // --no-focus: force background:true when creating tabs.
+        if (NO_FOCUS && method == "Target.createTarget") {
+            Json params = Json::obj();
+            const Json* pv = out.get("params");
+            if (pv && pv->is_obj()) params = *pv;
+            params.set("background", Json::boolean(true));
+            out.set("params", params);
+            Json rf = Json::obj();
+            rf.set("remote", Json::str(conn->remote));
+            rf.set("kind", Json::str(conn->kind));
+            rf.set("method", Json::str(method));
+            rf.set("param", Json::str("background"));
+            audit_event("cdp_rewrite", rf);
+        }
+        if (method == "Target.disposeBrowserContext") {
+            const Json* pv = out.get("params");
+            if (pv && pv->is_obj()) {
+                const Json* cv = pv->get("browserContextId");
+                if (cv && cv->type == Json::STR) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    conn->contexts.erase(cv->s);
+                }
+            }
+        }
         long long iid;
         std::string wrapped;
         {
@@ -1258,6 +1526,7 @@ public:
             p->conn = conn;
             p->orig_id = *idv;
             p->wrapped_main = wrapped;
+            p->method = method;
             pending_[iid] = p;
         }
         write_ws(out.dump());
@@ -1266,6 +1535,7 @@ public:
     void cleanup_client(const std::shared_ptr<Client>& conn) {
         if (conn->closed.exchange(true)) return;
         std::vector<std::string> owned;
+        std::vector<std::string> contexts;
         {
             std::lock_guard<std::mutex> lk(mu_);
             clients_.erase(conn);
@@ -1286,6 +1556,8 @@ public:
                 }
             }
             conn->owned.clear();
+            for (const auto& cid : conn->contexts) contexts.push_back(cid);
+            conn->contexts.clear();
         }
         if (!closed_.load()) {
             for (const auto& sid : owned) {
@@ -1293,7 +1565,18 @@ public:
                 params.set("sessionId", Json::str(sid));
                 send_fire("Target.detachFromTarget", std::move(params));
             }
+            for (const auto& cid : contexts) {
+                Json params = Json::obj();
+                params.set("browserContextId", Json::str(cid));
+                send_fire("Target.disposeBrowserContext", std::move(params));
+            }
         }
+        Json f = Json::obj();
+        f.set("remote", Json::str(conn->remote));
+        f.set("kind", Json::str(conn->kind));
+        f.set("sessions_detached", Json::num((long long)owned.size()));
+        f.set("contexts_disposed", Json::num((long long)contexts.size()));
+        audit_event("ws_close", f);
     }
 
     [[noreturn]] void dead(const std::string& why) {
@@ -1406,13 +1689,21 @@ private:
                 const Json* sv = out.get("sessionId");
                 if (sv && sv->type == Json::STR && sv->s == p->wrapped_main) out.erase("sessionId");
             }
-            if (!msg.get("error")) {
+            const Json* ev = msg.get("error");
+            if (!ev || ev->type == Json::NUL) {
                 const Json* res = out.get("result");
                 if (res && res->is_obj()) {
                     const Json* rsid = res->get("sessionId");
                     if (rsid && rsid->type == Json::STR) {
                         std::lock_guard<std::mutex> lk(mu_);
                         register_session_locked(rsid->s, conn);
+                    }
+                    if (p->method == "Target.createBrowserContext") {
+                        const Json* rcid = res->get("browserContextId");
+                        if (rcid && rcid->type == Json::STR && !rcid->s.empty()) {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            if (!conn->closed.load()) conn->contexts.insert(rcid->s);
+                        }
                     }
                 }
             }
@@ -1490,14 +1781,14 @@ private:
 // ---------------------------------------------------------------------------
 // HTTP proxy + WS endpoint handlers
 // ---------------------------------------------------------------------------
-static void proxy_http(sock_t client, const HttpRequest& req) {
+static void proxy_http(sock_t client, const HttpRequest& req, const std::string& remote) {
     std::string head = req.method + " " + req.target + " HTTP/1.1\r\n";
     bool has_cl = false;
     for (const auto& h : req.headers) {
         std::string kl = to_lower(h.name);
         if (kl == "host" || kl == "connection" || kl == "proxy-connection" || kl == "keep-alive" ||
-            kl == "transfer-encoding" || kl == "te" || kl == "trailer" || kl == "upgrade" ||
-            kl == "accept-encoding") {
+            kl == "authorization" || kl == "transfer-encoding" || kl == "te" || kl == "trailer" ||
+            kl == "upgrade" || kl == "accept-encoding") {
             continue;
         }
         if (kl == "content-length") has_cl = true;
@@ -1525,6 +1816,7 @@ static void proxy_http(sock_t client, const HttpRequest& req) {
     }
     if (up != INVALID_SOCK) SOCK_CLOSE(up);
     if (!ok) {
+        audit_http_req(remote, req.method, req.target, 502, "upstream_error");
         send_plain(client, 502, "Bad Gateway", std::string("upstream debug port error: ") + err);
         return;
     }
@@ -1552,12 +1844,14 @@ static void proxy_http(sock_t client, const HttpRequest& req) {
     out += "Connection: close\r\n\r\n";
     if (req.method != "HEAD") out += body;
     socket_write_all(client, out);
+    audit_http_req(remote, req.method, req.target, resp.status);
 }
 
 static void handle_ws(sock_t client, const HttpRequest& req, std::string& leftover,
-                      Upstream* upstream) {
+                      Upstream* upstream, const std::string& remote) {
     std::string key = trim(get_header(req.headers, "sec-websocket-key"));
     if (key.empty()) {
+        audit_http_req(remote, req.method, req.target, 400, "missing_key");
         send_plain(client, 400, "Bad Request", "missing Sec-WebSocket-Key");
         return;
     }
@@ -1582,12 +1876,14 @@ static void handle_ws(sock_t client, const HttpRequest& req, std::string& leftov
             }
             main_session = sv->s;
         } catch (const std::exception& e) {
+            audit_http_req(remote, req.method, req.target, 404, "no_such_target");
             send_plain(client, 404, "Not Found",
                        "no such target: " + target_id + " (" + e.what() + ")");
             return;
         }
         kind = "page";
     } else {
+        audit_http_req(remote, req.method, req.target, 404, "unknown_ws_path");
         send_plain(client, 404, "Not Found", "unknown websocket path");
         return;
     }
@@ -1599,15 +1895,17 @@ static void handle_ws(sock_t client, const HttpRequest& req, std::string& leftov
     hs += "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
     if (!socket_write_all(client, hs)) return;
 
-    auto conn = std::make_shared<Client>(client, kind, main_session);
+    auto conn = std::make_shared<Client>(client, kind, main_session, remote);
     upstream->add_client(conn);
-    if (!main_session.empty()) {
-        // Register the page client's main session before reading its frames.
-        // Use a tiny internal call through handle? Expose via a helper: we register via
-        // invoking add_client plus a special registration below (see Upstream::attach_session).
-    }
-    // NOTE: registration needs Upstream's lock; call register_client_session helper.
     if (!main_session.empty()) upstream->register_client_session(conn, main_session);
+    {
+        Json wf = Json::obj();
+        wf.set("remote", Json::str(remote));
+        wf.set("kind", Json::str(kind));
+        wf.set("path", Json::str(strip_query(req.target)));
+        wf.set("status", Json::num(101));
+        audit_event("ws_open", wf);
+    }
 
     std::string buf = leftover;
     std::string parts;
@@ -1625,6 +1923,7 @@ static void handle_ws(sock_t client, const HttpRequest& req, std::string& leftov
                 }
                 if (fr.opcode == 0xA) continue;
                 if (fr.opcode == 0x0 || fr.opcode == 0x1 || fr.opcode == 0x2) {
+                    if (parts.size() + fr.payload.size() > MAX_WS_MESSAGE) throw WsTooLargeException();
                     parts += fr.payload;
                     if (fr.fin) {
                         std::string raw = std::move(parts);
@@ -1633,6 +1932,9 @@ static void handle_ws(sock_t client, const HttpRequest& req, std::string& leftov
                     }
                 }
             }
+        } catch (const WsTooLargeException&) {
+            conn->wsconn.send_close(1009, "message too big");
+            break;
         } catch (...) {
             break;
         }
@@ -1646,7 +1948,7 @@ done:
     SOCK_CLOSE(client);
 }
 
-static void handle_connection(sock_t client, Upstream* upstream) {
+static void handle_connection(sock_t client, const std::string& remote, Upstream* upstream) {
     try {
         std::string buf;
         HttpRequest req;
@@ -1654,12 +1956,19 @@ static void handle_connection(sock_t client, Upstream* upstream) {
             SOCK_CLOSE(client);
             return;
         }
-        std::string upgrade = to_lower(trim(get_header(req.headers, "upgrade")));
-        if (req.method == "GET" && upgrade == "websocket") {
-            handle_ws(client, req, buf, upstream);
+        SecurityReject rej;
+        if (!security_check(req, rej)) {
+            audit_http_req(remote, req.method, req.target, rej.status, rej.reason);
+            send_plain(client, rej.status, reason_for(rej.status), rej.message, rej.extra_headers);
+            SOCK_CLOSE(client);
             return;
         }
-        proxy_http(client, req);
+        std::string upgrade = to_lower(trim(get_header(req.headers, "upgrade")));
+        if (req.method == "GET" && upgrade == "websocket") {
+            handle_ws(client, req, buf, upstream, remote);
+            return;
+        }
+        proxy_http(client, req, remote);
     } catch (...) {
         // swallow connection-level errors
     }
@@ -1715,28 +2024,55 @@ int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
 #endif
 
-    std::string host;
     int port = -1;
+    std::string token;
+    std::string log_path;
+    bool no_focus = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--host" && i + 1 < argc) {
-            host = argv[++i];
-        } else if (a.rfind("--host=", 0) == 0) {
-            host = a.substr(7);
-        } else if (a == "--port" && i + 1 < argc) {
+        if (a == "--port" && i + 1 < argc) {
             try { port = std::stoi(argv[++i]); } catch (...) { port = -2; }
         } else if (a.rfind("--port=", 0) == 0) {
             try { port = std::stoi(a.substr(7)); } catch (...) { port = -2; }
+        } else if (a == "--token" && i + 1 < argc) {
+            token = argv[++i];
+        } else if (a.rfind("--token=", 0) == 0) {
+            token = a.substr(8);
+        } else if (a == "--log" && i + 1 < argc) {
+            log_path = argv[++i];
+        } else if (a.rfind("--log=", 0) == 0) {
+            log_path = a.substr(6);
+        } else if (a == "--no-focus") {
+            no_focus = true;
         } else {
-            log_err_line("usage: %s [--host HOST] [--port PORT]", argv[0]);
+            log_err_line("usage: %s [--port PORT] [--token TOKEN] [--log PATH] [--no-focus]", argv[0]);
             return 2;
         }
     }
-    if (host.empty()) {
-        const char* eh = std::getenv("CDP_DAEMON_HOST");
-        host = (eh && *eh) ? trim(eh) : "";
-        if (host.empty()) host = "0.0.0.0";
+    if (token.empty()) {
+        const char* et = std::getenv("CDP_DAEMON_TOKEN");
+        if (et && *et) token = trim(et);
     }
+    if (!token.empty()) token = trim(token);
+    if (token.empty()) token = hex_encode(random_bytes(32));  // 256-bit random Bearer token
+    for (unsigned char c : token) {
+        if (c < 0x21 || c > 0x7e) {
+            log_err_line("[daemon] invalid token: only visible ASCII characters allowed");
+            return 2;
+        }
+    }
+    if (!no_focus) {
+        const char* nf = std::getenv("CDP_DAEMON_NO_FOCUS");
+        if (nf) {
+            std::string v = to_lower(trim(nf));
+            no_focus = (v == "1" || v == "true" || v == "yes" || v == "on");
+        }
+    }
+    if (log_path.empty()) {
+        const char* el = std::getenv("CDP_DAEMON_LOG");
+        if (el && *el) log_path = trim(el);
+    }
+    log_path = trim(log_path);
     if (port == -1) {
         const char* ep = std::getenv("CDP_DAEMON_PORT");
         if (ep && *ep) {
@@ -1749,7 +2085,17 @@ int main(int argc, char** argv) {
         log_err_line("[daemon] invalid port");
         return 2;
     }
-    LISTEN_HOST = host;
+    AUTH_TOKEN = token;
+    AUDIT_LOG_PATH = log_path;
+    NO_FOCUS = no_focus;
+    if (!AUDIT_LOG_PATH.empty()) {
+        std::ofstream af(AUDIT_LOG_PATH, std::ios::app | std::ios::binary);
+        if (!af.is_open()) {
+            log_err_line("[daemon] cannot open audit log %s", AUDIT_LOG_PATH.c_str());
+            return 1;
+        }
+    }
+    LISTEN_HOST = "127.0.0.1";
     LISTEN_PORT = port;
     const char* pf = std::getenv("CDP_DEVTOOLS_PORT_FILE");
     PORT_FILE = (pf && *pf) ? std::string(pf) : default_port_file();
@@ -1784,27 +2130,42 @@ int main(int argc, char** argv) {
         log_err_line("[daemon] connect failed: %s", e.what());
         return 1;
     }
-    log_line("[daemon] connected (never reconnects); listening http://%s:%d (public, anonymous)",
-             LISTEN_HOST.c_str(), LISTEN_PORT);
+    log_line("[daemon] bearer token: %s", AUTH_TOKEN.c_str());
+    {
+        Json sf = Json::obj();
+        sf.set("listen", Json::str("http://127.0.0.1:" + std::to_string(LISTEN_PORT)));
+        sf.set("auth", Json::str("bearer"));
+        sf.set("no_focus", Json::boolean(NO_FOCUS));
+        audit_event("startup", sf);
+    }
+    log_line("[daemon] connected (never reconnects); listening http://127.0.0.1:%d (loopback only, Bearer auth required)",
+             LISTEN_PORT);
 
     sock_t server = INVALID_SOCK;
     try {
-        server = listen_tcp(LISTEN_HOST, LISTEN_PORT);
+        server = listen_tcp("127.0.0.1", LISTEN_PORT);
     } catch (const std::exception& e) {
         log_err_line("[daemon] listen failed: %s", e.what());
         return 1;
     }
 
     for (;;) {
-        sock_t c = ::accept(server, nullptr, nullptr);
+        sockaddr_storage ss{};
+#ifdef _WIN32
+        int slen = sizeof(ss);
+#else
+        socklen_t slen = sizeof(ss);
+#endif
+        sock_t c = ::accept(server, (sockaddr*)&ss, &slen);
         if (c == INVALID_SOCK) {
 #ifndef _WIN32
             if (errno == EINTR) continue;
 #endif
             continue;
         }
+        std::string remote = sockaddr_to_ip(ss);
         try {
-            std::thread([c, up = upstream.get()] { handle_connection(c, up); }).detach();
+            std::thread([c, remote, up = upstream.get()] { handle_connection(c, remote, up); }).detach();
         } catch (...) {
             SOCK_CLOSE(c);
         }

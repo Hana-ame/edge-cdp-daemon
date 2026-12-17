@@ -44,10 +44,11 @@ jobs:
           printf '9987\n/devtools/browser/mock-uuid\n' > tests/tmp/DevToolsActivePort
           python tests/mock_cdp.py 9987 > mock.log 2>&1 &
           sleep 1
+          export CDP_DAEMON_TOKEN=release-smoke-token-0123456789
           CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort ./dist/edge-cdp-daemon.exe --port 9485 > exe.log 2>&1 &
           ready=0
           for _ in $(seq 1 150); do
-            if curl -fsS http://127.0.0.1:9485/json/version 2>/dev/null | grep -q webSocketDebuggerUrl; then ready=1; break; fi
+            if curl -fsS -H "Authorization: Bearer $CDP_DAEMON_TOKEN" http://127.0.0.1:9485/json/version 2>/dev/null | grep -q webSocketDebuggerUrl; then ready=1; break; fi
             sleep 0.2
           done
           if [ "$ready" != 1 ]; then

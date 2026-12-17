@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """标准 CDP 接口冒烟测试（纯标准库，配合 tests/mock_cdp.py 使用）。
 
-验证 daemon 暴露的接口与浏览器调试端口完全一致（不多不少）、公开匿名、上游 WS 永不重连：
+验证 daemon 暴露的接口与浏览器调试端口完全一致（不多不少）、Bearer 鉴权、上游 WS 永不重连：
   - HTTP /json/version、/json/list、/json、/json/protocol、/、/json/new、
     /json/activate/<id>、/json/close/<id> 透明透传，URL 改写为 daemon 地址；
     旧的自定义接口（/status、/js、/targets 等）不存在（404）。
@@ -9,9 +9,10 @@
     事件、大帧、ping/pong、多客户端并发、各自断开互不影响。
   - 上游 WS 连接数始终为 1（Mock.getConnCount），上游断开后 daemon 退出而不是重连。
 
-用法：
+用法（设置 CDP_DAEMON_TOKEN 时请求会自动带上 Authorization: Bearer）：
   mkdir -p tests/tmp
   printf '9987\\n/devtools/browser/mock-uuid\\n' > tests/tmp/DevToolsActivePort
+  export CDP_DAEMON_TOKEN=testtoken123
   python tests/mock_cdp.py 9987 &
   CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort python python/cdp_daemon.py --port 9481 &
   python tests/ws_smoke.py 9481
@@ -28,6 +29,14 @@ import time
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WS_PATH = "/devtools/browser/mock-uuid"
+AUTH_TOKEN = os.environ.get("CDP_DAEMON_TOKEN", "").strip()
+
+
+def _with_auth(headers):
+    h = dict(headers or {})
+    if AUTH_TOKEN and not any(k.lower() == "authorization" for k in h):
+        h["Authorization"] = f"Bearer {AUTH_TOKEN}"
+    return h
 
 
 class WSClient:
@@ -45,7 +54,7 @@ class WSClient:
             f"Sec-WebSocket-Key: {key}\r\n"
             "Sec-WebSocket-Version: 13\r\n"
         )
-        for k, v in (headers or {}).items():
+        for k, v in _with_auth(headers).items():
             req += f"{k}: {v}\r\n"
         req += "\r\n"
         self.s.sendall(req.encode())
@@ -134,7 +143,7 @@ def http_req(port, path, method="GET", body=None, headers=None, timeout=15):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         data = body.encode("utf-8") if isinstance(body, str) else body
-        h = dict(headers or {})
+        h = _with_auth(headers)
         if data is not None and "Content-Length" not in h:
             h["Content-Length"] = str(len(data))
         conn.request(method, path, body=data, headers=h)

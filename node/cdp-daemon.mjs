@@ -11,7 +11,12 @@
  *           WebSocket 端点，消息格式与定义与浏览器完全一致（支持多个客户端）。
  *
  * 特性：
- *   - 公开、匿名：不设 token、IP 白名单或任何鉴权；默认监听 0.0.0.0；
+ *   - 仅绑定 127.0.0.1；Host 必须回环（否则 421）；带 Origin 的请求直接 403；
+ *   - 默认启用 256-bit 随机 Bearer Token 鉴权（--token / CDP_DAEMON_TOKEN 可指定）；
+ *   - --log <path> 仅记录元数据的 JSONL 审计日志；
+ *   - 拦截 Browser.close（本地返回 {}）；客户端断开自动 detach 其 session 并销毁其创建的 BrowserContext；
+ *   - --no-focus 给 Target.createTarget 注入 background:true，并屏蔽 Target.activateTarget / Page.bringToFront；
+ *   - WebSocket 单帧/单消息上限 128 MB；
  *   - 与浏览器的 WebSocket 只在启动时连一次，永远不重连；上游断开即退出。
  *
  * 前置: edge://inspect -> Remote debugging -> 勾选 "Allow remote debugging for this browser instance"
@@ -19,12 +24,14 @@
  *
  * 用法:
  *   node cdp-daemon.mjs
- *   node cdp-daemon.mjs --host 127.0.0.1 --port 9412
- *   curl "http://127.0.0.1:9412/json/version"
+ *   node cdp-daemon.mjs --port 9412
+ *   curl -H "Authorization: Bearer <token>" "http://127.0.0.1:9412/json/version"
  *
  * 环境变量（命令行 flag 优先级高于环境变量）:
- *   CDP_DAEMON_HOST         监听地址, 默认 0.0.0.0 (--host)
  *   CDP_DAEMON_PORT         监听端口, 默认 9412 (--port)
+ *   CDP_DAEMON_TOKEN        Bearer Token, 默认每次启动随机生成 256-bit hex (--token)
+ *   CDP_DAEMON_LOG          仅元数据 JSONL 审计日志路径 (--log)
+ *   CDP_DAEMON_NO_FOCUS     1/true 等价于 --no-focus
  *   CDP_DEVTOOLS_PORT_FILE  DevToolsActivePort 路径, 默认 Edge 稳定版默认目录
  *   CDP_CONNECT_TIMEOUT     握手等待人工确认的毫秒数, 默认 0 = 永久等待; >0 才限时
  */
@@ -45,20 +52,24 @@ function printHelp() {
   console.log(
     "用法: node cdp-daemon.mjs [options]\n\n" +
     "选项:\n" +
-    "  --host <addr>         监听地址（默认 0.0.0.0；覆盖 CDP_DAEMON_HOST）\n" +
-    "  --port <port>         监听端口（默认 9412 或 CDP_DAEMON_PORT）\n" +
+    "  --port <port>         监听端口（默认 9412 或 CDP_DAEMON_PORT；始终仅绑定 127.0.0.1）\n" +
+    "  --token <token>       Bearer 鉴权令牌（默认随机 256-bit hex；覆盖 CDP_DAEMON_TOKEN）\n" +
+    "  --log <path>          仅记录元数据的 JSONL 审计日志（覆盖 CDP_DAEMON_LOG）\n" +
+    "  --no-focus            新标签页注入 background:true，屏蔽 Target.activateTarget / Page.bringToFront\n" +
     "  -h, --help            显示此帮助信息\n",
   );
 }
 
 function parseArgs(argv) {
-  const opts = { host: null, port: null };
-  const valueFlags = { "--host": "host", "--port": "port" };
+  const opts = { port: null, token: null, log: null, noFocus: false };
+  const valueFlags = { "--port": "port", "--token": "token", "--log": "log" };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "-h" || arg === "--help") {
       printHelp();
       process.exit(0);
+    } else if (arg === "--no-focus") {
+      opts.noFocus = true;
     } else if (arg.includes("=") && valueFlags[arg.slice(0, arg.indexOf("="))]) {
       const idx = arg.indexOf("=");
       opts[valueFlags[arg.slice(0, idx)]] = arg.slice(idx + 1);
@@ -76,6 +87,10 @@ function parseArgs(argv) {
   return opts;
 }
 
+function envTruthy(raw) {
+  return ["1", "true", "yes", "on"].includes(String(raw ?? "").trim().toLowerCase());
+}
+
 /** 握手等待确认超时（毫秒）。0 / 负数 / inf / forever / 留空 → 0 = 永久等待 */
 function parseConnectTimeout(raw) {
   const s = String(raw ?? "").trim().toLowerCase();
@@ -87,29 +102,131 @@ function parseConnectTimeout(raw) {
 
 function loadConfig() {
   const args = parseArgs(process.argv.slice(2));
-  const envHost = (process.env.CDP_DAEMON_HOST || "").trim();
-  const host = args.host !== null ? args.host.trim() : (envHost || "0.0.0.0");
   const port = args.port !== null ? Number(args.port) : Number(process.env.CDP_DAEMON_PORT || 9412);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     console.error(`[daemon] 无效端口: ${args.port ?? process.env.CDP_DAEMON_PORT}`);
     process.exit(2);
   }
+  let token = args.token !== null ? String(args.token).trim() : String(process.env.CDP_DAEMON_TOKEN || "").trim();
+  if (!token) token = crypto.randomBytes(32).toString("hex"); // 256-bit random Bearer token
+  if (!/^[\x21-\x7e]+$/.test(token)) {
+    console.error("[daemon] 无效 token：只能包含可见 ASCII 字符且不能含空白");
+    process.exit(2);
+  }
+  const rawLog = args.log !== null ? args.log : (process.env.CDP_DAEMON_LOG || "");
+  const logPath = String(rawLog).trim() || null;
+  const noFocus = Boolean(args.noFocus) || envTruthy(process.env.CDP_DAEMON_NO_FOCUS);
   return {
     portFile: process.env.CDP_DEVTOOLS_PORT_FILE || DEFAULT_PORT_FILE,
-    host,
+    host: "127.0.0.1",
     port,
+    token,
+    logPath,
+    noFocus,
     connectTimeout: parseConnectTimeout(process.env.CDP_CONNECT_TIMEOUT),
   };
 }
 
 const cfg = loadConfig();
 const PORT_FILE = cfg.portFile;
-const LISTEN_HOST = cfg.host;
+const LISTEN_HOST = "127.0.0.1";
 const LISTEN_PORT = cfg.port;
+const AUTH_TOKEN = cfg.token;
+const AUDIT_LOG_PATH = cfg.logPath;
+const NO_FOCUS = cfg.noFocus;
 const CONNECT_TIMEOUT = cfg.connectTimeout;
+const MAX_WS_FRAME = 128 * 1024 * 1024;
+const MAX_WS_MESSAGE = 128 * 1024 * 1024;
 let BROWSER_PORT = 0;
 let BROWSER_WS_PATH = "";
 let upstream = null;
+
+function stripQuery(target) {
+  const s = String(target || "");
+  const i = s.search(/[?#]/);
+  return i >= 0 ? s.slice(0, i) : s;
+}
+
+function audit(event, fields = {}) {
+  if (!AUDIT_LOG_PATH) return;
+  const rec = { ts: new Date().toISOString(), event, ...fields };
+  try {
+    fs.appendFileSync(AUDIT_LOG_PATH, JSON.stringify(rec) + "\n", "utf8");
+  } catch { /* ignore */ }
+}
+
+function auditHttp(req, status, reason) {
+  const fields = {
+    remote: normalizeRemote(req.socket && req.socket.remoteAddress),
+    method: req.method || "",
+    path: stripQuery(req.url),
+    status,
+  };
+  if (reason) fields.reason = reason;
+  audit("http", fields);
+}
+
+function isLoopbackHost(value) {
+  if (typeof value !== "string") return false;
+  const h = value.trim().toLowerCase();
+  if (!h || /\s/.test(h)) return false;
+  if (h.startsWith("[")) {
+    const end = h.indexOf("]");
+    if (end < 0) return false;
+    const name = h.slice(1, end);
+    const rest = h.slice(end + 1);
+    if (rest) {
+      if (!/^:\d+$/.test(rest)) return false;
+      const p = Number(rest.slice(1));
+      if (!(p >= 1 && p <= 65535)) return false;
+    }
+    return name === "::1";
+  }
+  if ((h.match(/:/g) || []).length > 1) return false;
+  let name = h;
+  const colon = h.lastIndexOf(":");
+  if (colon >= 0) {
+    name = h.slice(0, colon);
+    const p = h.slice(colon + 1);
+    if (!/^\d+$/.test(p)) return false;
+    const pn = Number(p);
+    if (!(pn >= 1 && pn <= 65535)) return false;
+  }
+  return name === "127.0.0.1" || name === "localhost";
+}
+
+function bearerOk(headerValue) {
+  if (typeof headerValue !== "string") return false;
+  const m = headerValue.trim().match(/^Bearer[ \t]+(.+)$/i);
+  if (!m) return false;
+  const got = Buffer.from(m[1].trim(), "utf8");
+  const want = Buffer.from(AUTH_TOKEN, "utf8");
+  return got.length === want.length && crypto.timingSafeEqual(got, want);
+}
+
+function normalizeRemote(addr) {
+  if (!addr) return "";
+  return String(addr).replace(/^::ffff:/i, "");
+}
+
+/** 返回 {status, message, headers?} 或 null；顺序：Origin 403 -> Host 421 -> Token 401。 */
+function securityReject(headers) {
+  if (Object.prototype.hasOwnProperty.call(headers, "origin")) {
+    return { status: 403, message: "cross-origin request forbidden: Origin header is not allowed", reason: "origin_header" };
+  }
+  if (typeof headers.host !== "string" || !isLoopbackHost(headers.host)) {
+    return { status: 421, message: "misdirected request: Host must be a loopback address", reason: "non_loopback_host" };
+  }
+  if (typeof headers.authorization !== "string" || !bearerOk(headers.authorization)) {
+    return {
+      status: 401,
+      message: "unauthorized: Bearer token required",
+      reason: "unauthorized",
+      headers: { "WWW-Authenticate": "Bearer" },
+    };
+  }
+  return null;
+}
 
 class WS {
   constructor(sock, initialBuf = Buffer.alloc(0)) {
@@ -241,6 +358,7 @@ class WS {
 
   async recvText() {
     const parts = [];
+    let total = 0;
     for (;;) {
       const h = await this.readN(2);
       const fin = (h[0] & 0x80) !== 0;
@@ -248,11 +366,16 @@ class WS {
       let len = h[1] & 0x7f;
       if (len === 126) len = (await this.readN(2)).readUInt16BE(0);
       else if (len === 127) len = Number((await this.readN(8)).readBigUInt64BE(0));
+      if (len > MAX_WS_FRAME) throw new Error("ws frame too large");
       const payload = await this.readN(len);
       if (op === 0x8) throw new Error("收到关闭帧");
       if (op === 0x9) { this.sendPong(payload); continue; } // ping → pong
       if (op === 0xa) continue; // pong 忽略
-      if (op === 0x0 || op === 0x1 || op === 0x2) parts.push(payload);
+      if (op === 0x0 || op === 0x1 || op === 0x2) {
+        total += payload.length;
+        if (total > MAX_WS_MESSAGE) throw new Error("ws message too large");
+        parts.push(payload);
+      }
       if (fin) return Buffer.concat(parts).toString("utf8");
     }
   }
@@ -269,6 +392,7 @@ class WsServerConn {
     this.buf = initialBuf;
     this.waiters = [];
     this.parts = [];
+    this.partsBytes = 0;
     this.closed = false;
     sock.on("data", (d) => {
       this.buf = Buffer.concat([this.buf, d]);
@@ -342,6 +466,10 @@ class WsServerConn {
       let len = h[1] & 0x7f;
       if (len === 126) len = (await this.readN(2)).readUInt16BE(0);
       else if (len === 127) len = Number((await this.readN(8)).readBigUInt64BE(0));
+      if (len > MAX_WS_FRAME) {
+        this.close(1009);
+        throw new Error("ws frame too large");
+      }
       const mask = masked ? await this.readN(4) : null;
       let payload = await this.readN(len);
       if (mask) {
@@ -354,10 +482,18 @@ class WsServerConn {
       }
       if (op === 0x9) { this.sendFrame(0xa, payload); continue; } // ping → pong
       if (op === 0xa) continue; // pong 忽略
-      if (op === 0x0 || op === 0x1 || op === 0x2) this.parts.push(payload);
+      if (op === 0x0 || op === 0x1 || op === 0x2) {
+        this.parts.push(payload);
+        this.partsBytes += payload.length;
+        if (this.partsBytes > MAX_WS_MESSAGE) {
+          this.close(1009);
+          throw new Error("ws message too large");
+        }
+      }
       if (fin) {
         const all = Buffer.concat(this.parts);
         this.parts = [];
+        this.partsBytes = 0;
         return all.toString("utf8");
       }
     }
@@ -365,17 +501,17 @@ class WsServerConn {
 }
 
 /** 在升级前的原始 socket 上回一个普通 HTTP 错误响应（握手阶段还没有 HTTP 响应对象）。 */
-function rawHttpError(socket, code, message) {
-  const reason = ({ 400: "Bad Request", 404: "Not Found", 500: "Internal Server Error",
-    502: "Bad Gateway" })[code] || "Error";
+function rawHttpError(socket, code, message, extraHeaders = {}) {
+  const reason = ({ 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
+    421: "Misdirected Request", 500: "Internal Server Error", 502: "Bad Gateway" })[code] || "Error";
   const body = Buffer.from(message || reason, "utf8");
   try {
-    socket.write(
-      `HTTP/1.1 ${code} ${reason}\r\n` +
+    let head = `HTTP/1.1 ${code} ${reason}\r\n` +
       "Content-Type: text/plain; charset=utf-8\r\n" +
-      `Content-Length: ${body.length}\r\n` +
-      "Connection: close\r\n\r\n",
-    );
+      `Content-Length: ${body.length}\r\n`;
+    for (const [k, v] of Object.entries(extraHeaders || {})) head += `${k}: ${v}\r\n`;
+    head += "Connection: close\r\n\r\n";
+    socket.write(head);
     socket.write(body);
   } catch { /* ignore */ }
   try { socket.end(); } catch { /* ignore */ }
@@ -385,12 +521,14 @@ function rawHttpError(socket, code, message) {
 
 class Client {
   /** 一个下游 CDP 客户端连接：browser 级（共享上游顶层通道）或 page 级（独占一个 session）。 */
-  constructor(owner, wsConn, kind, mainSession = null) {
+  constructor(owner, wsConn, kind, mainSession = null, remote = "") {
     this.upstream = owner;
     this.wsConn = wsConn;
     this.kind = kind;
     this.mainSession = mainSession;
+    this.remote = remote || "";
     this.owned = new Set();
+    this.contexts = new Set();
     this.closed = false;
   }
 
@@ -514,9 +652,18 @@ class Upstream {
     for (const sid of owned) {
       if (this.sessionOwner.get(sid) === conn) this.sessionOwner.delete(sid);
     }
+    const contexts = [...conn.contexts];
+    conn.contexts.clear();
     if (!this.closed) {
       for (const sid of owned) this.sendFire("Target.detachFromTarget", { sessionId: sid });
+      for (const cid of contexts) this.sendFire("Target.disposeBrowserContext", { browserContextId: cid });
     }
+    audit("ws_close", {
+      remote: conn.remote,
+      kind: conn.kind,
+      sessions_detached: owned.length,
+      contexts_disposed: contexts.length,
+    });
   }
 
   _onText(raw) {
@@ -544,8 +691,14 @@ class Upstream {
       if (!conn || conn.closed) return;
       const out = { ...msg, id: p.origId };
       if (p.wrappedMain && out.sessionId === p.wrappedMain) delete out.sessionId;
-      if (!msg.error && out.result && typeof out.result.sessionId === "string") {
-        this._registerSession(out.result.sessionId, conn);
+      if (!msg.error && out.result && typeof out.result === "object") {
+        if (typeof out.result.sessionId === "string") {
+          this._registerSession(out.result.sessionId, conn);
+        }
+        if (p.method === "Target.createBrowserContext"
+            && typeof out.result.browserContextId === "string" && out.result.browserContextId) {
+          if (!conn.closed) conn.contexts.add(out.result.browserContextId);
+        }
       }
       conn.sendJson(out);
       return;
@@ -606,7 +759,38 @@ class Upstream {
       this._write(msg);
       return;
     }
+    const method = typeof msg.method === "string" ? msg.method : "";
+    audit("cdp_request", { remote: conn.remote, kind: conn.kind, method });
+
+    const localReply = (reason) => {
+      audit("cdp_blocked", { remote: conn.remote, kind: conn.kind, method, reason });
+      const resp = { id: msg.id, result: {} };
+      if (msg.sessionId != null) resp.sessionId = msg.sessionId;
+      conn.sendJson(resp);
+    };
+    // 防误操作：脚本退出常发的 Browser.close 本地吞掉，绝不转发给日常浏览器。
+    if (method === "Browser.close") {
+      localReply("browser_close");
+      return;
+    }
+    // 防打扰：--no-focus 屏蔽抢焦点命令。
+    if (NO_FOCUS && (method === "Target.activateTarget" || method === "Page.bringToFront")) {
+      localReply("no_focus");
+      return;
+    }
+
     const out = { ...msg };
+    // 防打扰：--no-focus 为新标签页强制注入 background:true。
+    if (NO_FOCUS && method === "Target.createTarget") {
+      const params = (out.params && typeof out.params === "object" && !Array.isArray(out.params))
+        ? { ...out.params } : {};
+      params.background = true;
+      out.params = params;
+      audit("cdp_rewrite", { remote: conn.remote, kind: conn.kind, method, param: "background" });
+    }
+    if (method === "Target.disposeBrowserContext" && out.params && typeof out.params === "object") {
+      if (typeof out.params.browserContextId === "string") conn.contexts.delete(out.params.browserContextId);
+    }
     const id = ++this.nextId;
     let wrappedMain = null;
     if (conn.kind === "page" && out.sessionId == null) {
@@ -614,7 +798,7 @@ class Upstream {
       out.sessionId = wrappedMain;
     }
     out.id = id;
-    this.pending.set(id, { conn, origId: msg.id, wrappedMain });
+    this.pending.set(id, { conn, origId: msg.id, wrappedMain, method });
     this._write(out);
   }
 }
@@ -628,7 +812,7 @@ function replaceBufAll(buf, fromStr, toStr) {
 function proxyHttp(req, res) {
   const headers = {};
   for (const [k, v] of Object.entries(req.headers)) {
-    if (["host", "connection", "proxy-connection", "keep-alive",
+    if (["host", "connection", "proxy-connection", "keep-alive", "authorization",
       "transfer-encoding", "te", "trailer", "upgrade", "accept-encoding"].includes(k)) {
       continue;
     }
@@ -656,12 +840,13 @@ function proxyHttp(req, res) {
         outHeaders[k] = v;
       }
       outHeaders["content-length"] = String(body.length);
+      const status = upRes.statusCode || 502;
       try {
-        const status = upRes.statusCode || 502;
         if (upRes.statusMessage) res.writeHead(status, upRes.statusMessage, outHeaders);
         else res.writeHead(status, outHeaders);
         res.end(req.method === "HEAD" ? undefined : body);
       } catch { /* ignore */ }
+      auditHttp(req, status);
     });
   });
   up.on("error", (e) => {
@@ -669,11 +854,34 @@ function proxyHttp(req, res) {
       try { res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" }); } catch { /* ignore */ }
     }
     try { res.end(`upstream debug port error: ${e.message}`); } catch { /* ignore */ }
+    auditHttp(req, 502, "upstream_error");
   });
   req.pipe(up);
 }
 
-function startClient(socket, head, key, kind, mainSession) {
+function sendHttpPlain(res, code, message, extraHeaders = {}) {
+  const body = Buffer.from(message || "", "utf8");
+  try {
+    res.writeHead(code, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Content-Length": body.length,
+      ...extraHeaders,
+    });
+    res.end(body);
+  } catch { /* ignore */ }
+}
+
+function handleHttp(req, res) {
+  const rej = securityReject(req.headers);
+  if (rej) {
+    auditHttp(req, rej.status, rej.reason);
+    sendHttpPlain(res, rej.status, rej.message, rej.headers);
+    return;
+  }
+  proxyHttp(req, res);
+}
+
+function startClient(socket, head, key, kind, mainSession, pathName = "") {
   if (socket.destroyed || upstream.closed) {
     if (mainSession && upstream && !upstream.closed) {
       upstream.sendFire("Target.detachFromTarget", { sessionId: mainSession });
@@ -695,24 +903,35 @@ function startClient(socket, head, key, kind, mainSession) {
     }
     return;
   }
+  const remote = normalizeRemote(socket.remoteAddress);
   const wsConn = new WsServerConn(socket, head);
-  const conn = new Client(upstream, wsConn, kind, mainSession);
+  const conn = new Client(upstream, wsConn, kind, mainSession, remote);
   upstream.addClient(conn);
   if (mainSession) upstream._registerSession(mainSession, conn);
+  audit("ws_open", { remote, kind, path: pathName, status: 101 });
   conn.run();
 }
 
 function handleUpgrade(req, socket, head) {
   socket.on("error", () => {});
+  const rej = securityReject(req.headers);
+  if (rej) {
+    auditHttp(req, rej.status, rej.reason);
+    return rawHttpError(socket, rej.status, rej.message, rej.headers);
+  }
   let u;
   try { u = new URL(req.url, "http://localhost"); } catch {
+    auditHttp(req, 400, "bad_url");
     return rawHttpError(socket, 400, "bad request url");
   }
   const key = req.headers["sec-websocket-key"];
-  if (!key) return rawHttpError(socket, 400, "missing Sec-WebSocket-Key");
+  if (!key) {
+    auditHttp(req, 400, "missing_key");
+    return rawHttpError(socket, 400, "missing Sec-WebSocket-Key");
+  }
 
   if (u.pathname === BROWSER_WS_PATH) {
-    return startClient(socket, head, key, "browser", null);
+    return startClient(socket, head, key, "browser", null, u.pathname);
   }
   if (u.pathname.startsWith("/devtools/page/") && u.pathname.length > "/devtools/page/".length) {
     const targetId = decodeURIComponent(u.pathname.slice("/devtools/page/".length));
@@ -720,23 +939,34 @@ function handleUpgrade(req, socket, head) {
       .then((r) => {
         const sid = r && r.sessionId;
         if (typeof sid !== "string" || !sid) {
+          auditHttp(req, 404, "no_such_target");
           rawHttpError(socket, 404, `no such target: ${targetId}`);
           return;
         }
-        startClient(socket, head, key, "page", sid);
+        startClient(socket, head, key, "page", sid, u.pathname);
       })
       .catch((e) => {
+        auditHttp(req, 404, "no_such_target");
         rawHttpError(socket, 404, `no such target: ${targetId} (${e.message})`);
       });
     return undefined;
   }
+  auditHttp(req, 404, "unknown_ws_path");
   return rawHttpError(socket, 404, "unknown websocket path");
 }
 
-const server = http.createServer(proxyHttp);
+const server = http.createServer(handleHttp);
 server.on("upgrade", handleUpgrade);
 
 async function main() {
+  if (AUDIT_LOG_PATH) {
+    try {
+      fs.closeSync(fs.openSync(AUDIT_LOG_PATH, "a"));
+    } catch (e) {
+      console.error(`[daemon] cannot open audit log ${AUDIT_LOG_PATH}: ${e.message}`);
+      process.exit(1);
+    }
+  }
   let lines;
   try {
     lines = fs.readFileSync(PORT_FILE, "utf8").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -763,9 +993,11 @@ async function main() {
   }
 
   upstream = new Upstream(ws);
+  console.log(`[daemon] bearer token: ${AUTH_TOKEN}`);
+  audit("startup", { listen: `http://${LISTEN_HOST}:${LISTEN_PORT}`, auth: "bearer", no_focus: NO_FOCUS });
   console.log(
     `[daemon] connected (never reconnects); listening http://${LISTEN_HOST}:${LISTEN_PORT} ` +
-    "(public, anonymous)",
+    "(loopback only, Bearer auth required)",
   );
   server.on("error", (e) => {
     console.error(`[daemon] listen failed: ${e.message}`);

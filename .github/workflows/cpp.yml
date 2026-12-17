@@ -41,7 +41,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           $gpp = (Get-Command g++ -ErrorAction SilentlyContinue).Source
           if (-not $gpp) { $gpp = "C:\mingw64\bin\g++.exe" }
-          & $gpp -std=c++17 -O2 -s -static -static-libgcc -static-libstdc++ -pthread -o "dist/edge-cdp-daemon-cpp-win64.exe" cpp/cdp_daemon.cpp -lws2_32
+          & $gpp -std=c++17 -O2 -s -static -static-libgcc -static-libstdc++ -pthread -o "dist/edge-cdp-daemon-cpp-win64.exe" cpp/cdp_daemon.cpp -lws2_32 -lbcrypt
           if ($LASTEXITCODE -ne 0) { throw "g++ build failed" }
 
       - name: Report size
@@ -66,10 +66,11 @@ jobs:
             sleep 0.1
           done
           if [ "$mock_ready" != 1 ]; then echo "mock did not start"; cat mock.log || true; exit 1; fi
+          export CDP_DAEMON_TOKEN=cpp-smoke-token-0123456789
           CDP_DEVTOOLS_PORT_FILE=tests/tmp/DevToolsActivePort ./dist/edge-cdp-daemon-cpp-win64.exe --port 9485 > exe.log 2>&1 &
           ready=0
           for _ in $(seq 1 150); do
-            if curl -fsS http://127.0.0.1:9485/json/version 2>/dev/null | grep -q webSocketDebuggerUrl; then ready=1; break; fi
+            if curl -fsS -H "Authorization: Bearer $CDP_DAEMON_TOKEN" http://127.0.0.1:9485/json/version 2>/dev/null | grep -q webSocketDebuggerUrl; then ready=1; break; fi
             sleep 0.2
           done
           if [ "$ready" != 1 ]; then
