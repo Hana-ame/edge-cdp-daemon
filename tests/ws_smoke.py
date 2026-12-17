@@ -495,6 +495,8 @@ def run(port):
     st_r, _ = recv_until_id(c, 510)
     assert cid1 not in st_r["result"]["contexts"], st_r
     assert sid1 not in st_r["result"]["sessions"], st_r
+    base_contexts = set(st_r["result"]["contexts"])
+    base_sessions = set(st_r["result"]["sessions"])
 
     # 在途 createBrowserContext & attachToTarget 期间客户端立即断开 -> 孤儿资源自动清理
     cc_race = WSClient("127.0.0.1", port, WS_PATH)
@@ -506,9 +508,9 @@ def run(port):
     time.sleep(0.6)
     c.send_text({"id": 511, "method": "Mock.getState"})
     st_r, _ = recv_until_id(c, 511)
-    assert len(st_r["result"]["contexts"]) == 0, st_r
-    # 确认之前的 sid 之外没有新增孤儿 session
-    assert all(s == sid for s in st_r["result"]["sessions"]), st_r
+    assert set(st_r["result"]["contexts"]) == base_contexts, st_r
+    # 确认与测试前基线一致，没有新增孤儿 session（兼容多 daemon 共享同一 mock_cdp.py 的 CI 场景）
+    assert set(st_r["result"]["sessions"]) == base_sessions, st_r
 
     # ---------- 多 browser 客户端并发 Target.setAutoAttach 隔离与断开清理 ----------
     ca = WSClient("127.0.0.1", port, WS_PATH)
