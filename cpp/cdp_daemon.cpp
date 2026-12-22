@@ -47,6 +47,7 @@ using sock_t = int;
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -218,6 +219,11 @@ static bool set_nonblocking(sock_t s, bool nb) {
 #endif
 }
 
+static void set_nodelay(sock_t s) {
+    int one = 1;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
+}
+
 // timeout_ms < 0: infinite
 static int wait_socket(sock_t s, bool for_write, long long timeout_ms) {
     fd_set fds;
@@ -273,6 +279,7 @@ static sock_t connect_tcp(const std::string& host, int port, long long timeout_m
         if (fd == INVALID_SOCK) continue;
         if (timeout_ms < 0) {
             if (::connect(fd, ai->ai_addr, (int)ai->ai_addrlen) == 0) {
+                set_nodelay(fd);
                 s = fd;
                 break;
             }
@@ -311,6 +318,7 @@ static sock_t connect_tcp(const std::string& host, int port, long long timeout_m
                 continue;
             }
             set_nonblocking(fd, false);
+            set_nodelay(fd);
             s = fd;
             break;
         }
@@ -1276,15 +1284,22 @@ static std::string reason_for(int code) {
 }
 
 static void send_plain(sock_t s, int code, const std::string& reason, const std::string& text,
-                       const std::string& extra_headers = "", bool include_body = true) {
+                       const std::string& extra_headers = "", bool include_body = true,
+                       bool keep_alive = false) {
     std::string body = text;
     std::string out = "HTTP/1.1 " + std::to_string(code) + " " + reason + "\r\n";
     out += "Content-Type: text/plain; charset=utf-8\r\n";
     out += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     out += extra_headers;
-    out += "Connection: close\r\n\r\n";
+    out += keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
     if (include_body && code != 101) out += body;
     socket_write_all(s, out);
+}
+
+static bool client_wants_keepalive(const HttpRequest& req) {
+    std::string conn = to_lower(get_header(req.headers, "connection"));
+    if (req.version == "HTTP/1.1") return conn.find("close") == std::string::npos;
+    return conn.find("keep-alive") != std::string::npos;
 }
 
 static void audit_http_req(const std::string& remote, const std::string& method,
@@ -1355,10 +1370,19 @@ static const char* DEFAULT_CPP_PORT = "9413";
 // ---------------------------------------------------------------------------
 // downstream WS connection + Client
 // ---------------------------------------------------------------------------
+static const size_t MAX_SEND_QUEUE = 64u * 1024u * 1024u;
+
+// Per-connection downstream writer: every send only enqueues, a dedicated
+// writer thread drains the queue, so one client that stops reading can never
+// block the upstream reader thread or any other client. A client that exceeds
+// MAX_SEND_QUEUE (64 MB) is dropped.
 class WsConn {
 public:
-    explicit WsConn(sock_t s) : sock_(s) {}
+    explicit WsConn(sock_t s) : sock_(s) {
+        writer_ = std::thread([this] { writer_loop(); });
+    }
     ~WsConn() {
+        shutdown_and_join();
         if (sock_ != INVALID_SOCK) {
             SOCK_CLOSE(sock_);
             sock_ = INVALID_SOCK;
@@ -1370,10 +1394,31 @@ public:
     sock_t fd() const { return sock_; }
 
     void send_frame(int opcode, const std::string& payload) {
+        if (!accepting_.load()) return;
         std::string frame = ws_encode_frame(opcode, payload, false);
-        std::lock_guard<std::mutex> lk(mu_);
-        if (closed_.load() || sock_ == INVALID_SOCK) return;
-        if (!socket_write_all(sock_, frame)) closed_.store(true);
+        std::lock_guard<std::mutex> lk(qmu_);
+        if (!accepting_.load() || stop_) return;
+        if (queued_ + frame.size() > MAX_SEND_QUEUE) {
+            // Slow/stalled client: drop it instead of buffering without bound.
+            accepting_.store(false);
+            closed_.store(true);
+            stop_ = true;
+            q_.clear();
+            queued_ = 0;
+            cv_.notify_all();
+            drained_cv_.notify_all();
+            if (sock_ != INVALID_SOCK) {
+#ifdef _WIN32
+                ::shutdown(sock_, SD_BOTH);
+#else
+                ::shutdown(sock_, SHUT_RDWR);
+#endif
+            }
+            return;
+        }
+        queued_ += frame.size();
+        q_.push_back(Item{std::move(frame), false});
+        cv_.notify_one();
     }
     void send_text(const std::string& text) { send_frame(0x1, text); }
     void send_pong(const std::string& payload) { send_frame(0xA, payload); }
@@ -1383,19 +1428,22 @@ public:
         payload.push_back((char)(code & 0xFF));
         payload.append(reason.substr(0, 120));
         std::string frame = ws_encode_frame(0x8, payload, false);
-        std::lock_guard<std::mutex> lk(mu_);
-        if (closed_.load() || sock_ == INVALID_SOCK) return;
-        closed_.store(true);
-        socket_write_all(sock_, frame);
-#ifdef _WIN32
-        ::shutdown(sock_, SD_BOTH);
-#else
-        ::shutdown(sock_, SHUT_RDWR);
-#endif
+        std::lock_guard<std::mutex> lk(qmu_);
+        if (!accepting_.load() || stop_) return;
+        accepting_.store(false);
+        queued_ += frame.size();
+        q_.push_back(Item{std::move(frame), true});
+        cv_.notify_one();
     }
     void shutdown_now() {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<std::mutex> lk(qmu_);
+        accepting_.store(false);
         closed_.store(true);
+        stop_ = true;
+        q_.clear();
+        queued_ = 0;
+        cv_.notify_all();
+        drained_cv_.notify_all();
         if (sock_ != INVALID_SOCK) {
 #ifdef _WIN32
             ::shutdown(sock_, SD_BOTH);
@@ -1404,12 +1452,103 @@ public:
 #endif
         }
     }
+    void shutdown_and_join() {
+        {
+            std::lock_guard<std::mutex> lk(qmu_);
+            accepting_.store(false);
+            closed_.store(true);
+            stop_ = true;
+            q_.clear();
+            queued_ = 0;
+            cv_.notify_all();
+            drained_cv_.notify_all();
+            if (sock_ != INVALID_SOCK) {
+#ifdef _WIN32
+                ::shutdown(sock_, SD_BOTH);
+#else
+                ::shutdown(sock_, SHUT_RDWR);
+#endif
+            }
+        }
+        if (writer_.joinable() && writer_.get_id() != std::this_thread::get_id()) writer_.join();
+    }
+    // Wait until everything enqueued so far has been written (or timeout).
+    void drain(int timeout_ms) {
+        std::unique_lock<std::mutex> lk(qmu_);
+        drained_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                             [&] { return (q_.empty() && !writer_busy_) || writer_done_; });
+    }
     bool is_closed() const { return closed_.load(); }
 
 private:
+    struct Item {
+        std::string data;
+        bool terminal = false;
+    };
+
     sock_t sock_;
-    std::mutex mu_;
+    std::thread writer_;
+    std::mutex qmu_;
+    std::condition_variable cv_;
+    std::condition_variable drained_cv_;
+    std::deque<Item> q_;
+    size_t queued_ = 0;
+    bool stop_ = false;
+    bool writer_busy_ = false;
+    bool writer_done_ = false;
+    std::atomic<bool> accepting_{true};
     std::atomic<bool> closed_{false};
+
+    void writer_loop() {
+        for (;;) {
+            Item it;
+            {
+                std::unique_lock<std::mutex> lk(qmu_);
+                cv_.wait(lk, [&] { return !q_.empty() || stop_; });
+                if (!q_.empty()) {
+                    it = std::move(q_.front());
+                    q_.pop_front();
+                    queued_ -= it.data.size();
+                    writer_busy_ = true;
+                } else {
+                    writer_done_ = true;
+                    drained_cv_.notify_all();
+                    return;
+                }
+            }
+            bool ok = socket_write_all(sock_, it.data);
+            bool term = it.terminal;
+            {
+                std::lock_guard<std::mutex> lk(qmu_);
+                writer_busy_ = false;
+                if (!ok) {
+                    closed_.store(true);
+                    accepting_.store(false);
+                    stop_ = true;
+                    q_.clear();
+                    queued_ = 0;
+                } else if (term) {
+                    closed_.store(true);
+                    accepting_.store(false);
+                    stop_ = true;
+                }
+                drained_cv_.notify_all();
+            }
+            if (!ok || term) {
+                if (sock_ != INVALID_SOCK) {
+#ifdef _WIN32
+                    ::shutdown(sock_, SD_BOTH);
+#else
+                    ::shutdown(sock_, SHUT_RDWR);
+#endif
+                }
+                std::lock_guard<std::mutex> lk(qmu_);
+                writer_done_ = true;
+                drained_cv_.notify_all();
+                return;
+            }
+        }
+    }
 };
 
 struct Client {
@@ -1590,7 +1729,11 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         clients_.insert(conn);
         if (conn->kind == "browser") browser_clients_.insert(conn);
-        if (!main_session.empty()) register_session_locked(main_session, conn);
+        if (!main_session.empty()) {
+            // A page-level endpoint owns exactly the session created for it.
+            reset_session_owner_locked(main_session, conn);
+            pending_attach_events_.erase(main_session);
+        }
     }
 
     Json invoke(const std::string& method, Json params, long long timeout_ms) {
@@ -1699,14 +1842,62 @@ public:
             rf.set("param", Json::str("background"));
             audit_event("cdp_rewrite", rf);
         }
+        // A client may only issue commands against sessions it owns.
+        if (has_orig_sid && orig_sv && orig_sv->type == Json::STR && !orig_sv->s.empty()) {
+            bool owned = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                owned = conn->owned.count(orig_sv->s) > 0;
+            }
+            if (!owned) {
+                Json ef = Json::obj();
+                ef.set("remote", Json::str(conn->remote));
+                ef.set("kind", Json::str(conn->kind));
+                ef.set("method", Json::str(method));
+                ef.set("reason", Json::str("session_not_owned"));
+                audit_event("cdp_blocked", ef);
+                if (has_id) {
+                    Json resp = Json::obj();
+                    resp.set("id", *idv);
+                    Json err = Json::obj();
+                    err.set("code", Json::num(-32000));
+                    err.set("message", Json::str("No session with given id"));
+                    resp.set("error", err);
+                    resp.set("sessionId", *orig_sv);
+                    conn->send_json(resp);
+                }
+                return;
+            }
+        }
+        // Shared upstream auto-attach: multiple browser clients can subscribe at
+        // once; the browser is only told to turn it off when the last one leaves.
         if (conn->kind == "browser" && !has_orig_sid && method == "Target.setAutoAttach") {
             const Json* pv = out.get("params");
-            if (pv && pv->is_obj()) {
-                const Json* av = pv->get("autoAttach");
-                if (av && av->type == Json::BOOL) {
+            const Json* av = (pv && pv->is_obj()) ? pv->get("autoAttach") : nullptr;
+            if (av && av->type == Json::BOOL) {
+                bool fake_ok = false;
+                {
                     std::lock_guard<std::mutex> lk(mu_);
-                    if (av->b) auto_attach_clients_.insert(conn);
-                    else auto_attach_clients_.erase(conn);
+                    if (av->b) {
+                        auto_attach_clients_.insert(conn);
+                        upstream_auto_attach_ = true;
+                    } else {
+                        auto_attach_clients_.erase(conn);
+                        if (upstream_auto_attach_ && !auto_attach_clients_.empty()) {
+                            fake_ok = true;  // other clients still subscribe; keep upstream enabled
+                        } else {
+                            upstream_auto_attach_ = false;
+                        }
+                    }
+                }
+                if (fake_ok) {
+                    if (has_id) {
+                        Json resp = Json::obj();
+                        resp.set("id", *idv);
+                        resp.set("result", Json::obj());
+                        conn->send_json(resp);
+                    }
+                    return;
                 }
             }
         }
@@ -1755,11 +1946,15 @@ public:
         if (conn->closed.exchange(true)) return;
         std::vector<std::string> owned;
         std::vector<std::string> contexts;
+        bool disable_upstream_auto = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             clients_.erase(conn);
             browser_clients_.erase(conn);
-            auto_attach_clients_.erase(conn);
+            if (auto_attach_clients_.erase(conn) && auto_attach_clients_.empty() && upstream_auto_attach_) {
+                upstream_auto_attach_ = false;
+                disable_upstream_auto = true;
+            }
             for (auto it = pending_.begin(); it != pending_.end();) {
                 if (it->second->kind == Pending::CLIENT && it->second->conn == conn) {
                     if (it->second->method == "Target.createBrowserContext" ||
@@ -1774,10 +1969,11 @@ public:
                     ++it;
                 }
             }
-            for (auto it = session_owner_.begin(); it != session_owner_.end();) {
-                if (it->second == conn) {
+            for (auto it = session_owners_.begin(); it != session_owners_.end();) {
+                if (it->second.erase(conn)) conn->owned.erase(it->first);
+                if (it->second.empty()) {
                     owned.push_back(it->first);
-                    it = session_owner_.erase(it);
+                    it = session_owners_.erase(it);
                 } else {
                     ++it;
                 }
@@ -1797,6 +1993,12 @@ public:
                 Json params = Json::obj();
                 params.set("browserContextId", Json::str(cid));
                 send_fire("Target.disposeBrowserContext", std::move(params));
+            }
+            if (disable_upstream_auto) {
+                Json params = Json::obj();
+                params.set("autoAttach", Json::boolean(false));
+                params.set("flatten", Json::boolean(true));
+                send_fire("Target.setAutoAttach", std::move(params));
             }
         }
         Json f = Json::obj();
@@ -1818,10 +2020,15 @@ public:
                 browser_clients_.clear();
                 auto_attach_clients_.clear();
                 pending_.clear();
-                session_owner_.clear();
+                session_owners_.clear();
+                pending_attach_events_.clear();
+                upstream_auto_attach_ = false;
             }
             for (auto& c : clients) {
                 try { c->wsconn.send_close(1011, "upstream closed"); } catch (...) {}
+            }
+            for (auto& c : clients) {
+                try { c->wsconn.drain(300); } catch (...) {}
             }
             try { ws_.close(); } catch (...) {}
         }
@@ -1839,7 +2046,9 @@ private:
     std::set<std::shared_ptr<Client>, PtrLess> clients_;
     std::set<std::shared_ptr<Client>, PtrLess> browser_clients_;
     std::set<std::shared_ptr<Client>, PtrLess> auto_attach_clients_;
-    std::unordered_map<std::string, std::shared_ptr<Client>> session_owner_;
+    bool upstream_auto_attach_ = false;
+    std::unordered_map<std::string, std::set<std::shared_ptr<Client>, PtrLess>> session_owners_;
+    std::map<std::string, Json> pending_attach_events_;
     std::atomic<bool> closed_{false};
 
     void write_ws(const std::string& raw) {
@@ -1851,10 +2060,37 @@ private:
         }
     }
 
-    void register_session_locked(const std::string& sid, const std::shared_ptr<Client>& conn) {
+    void add_owner_locked(const std::string& sid, const std::shared_ptr<Client>& conn) {
         if (sid.empty() || !conn) return;
-        session_owner_[sid] = conn;
+        session_owners_[sid].insert(conn);
         conn->owned.insert(sid);
+    }
+
+    void register_session_locked(const std::string& sid, const std::shared_ptr<Client>& conn) {
+        add_owner_locked(sid, conn);
+    }
+
+    // Give a session to exactly one client (page-level endpoints).
+    void reset_session_owner_locked(const std::string& sid, const std::shared_ptr<Client>& conn) {
+        if (sid.empty() || !conn) return;
+        auto it = session_owners_.find(sid);
+        if (it != session_owners_.end()) {
+            for (auto& o : it->second) {
+                if (o && o != conn) o->owned.erase(sid);
+            }
+            it->second.clear();
+        }
+        session_owners_[sid].insert(conn);
+        conn->owned.insert(sid);
+    }
+
+    void forget_session_locked(const std::string& sid) {
+        auto it = session_owners_.find(sid);
+        if (it == session_owners_.end()) return;
+        for (auto& o : it->second) {
+            if (o) o->owned.erase(sid);
+        }
+        session_owners_.erase(it);
     }
 
     void broadcast_browser(const Json& msg) {
@@ -1899,6 +2135,7 @@ private:
                 pending_.erase(it);
             }
             if (p->kind == Pending::INVOKE) {
+                std::string inv_sid;
                 {
                     std::lock_guard<std::mutex> lk(p->mu);
                     const Json* rv = msg.get("result");
@@ -1907,8 +2144,18 @@ private:
                     if (ev && ev->type != Json::NUL) {
                         p->has_error = true;
                         p->error = *ev;
+                    } else if (p->result.is_obj()) {
+                        const Json* rs = p->result.get("sessionId");
+                        if (rs && rs->type == Json::STR) inv_sid = rs->s;
                     }
                     p->done = true;
+                }
+                if (!inv_sid.empty()) {
+                    // Daemon-originated attach (page endpoint): drop any stashed
+                    // top-level attachedToTarget for this session; the owner is
+                    // registered by add_client() in handle_ws.
+                    std::lock_guard<std::mutex> lk(mu_);
+                    pending_attach_events_.erase(inv_sid);
                 }
                 p->cv.notify_all();
                 return;
@@ -1947,6 +2194,8 @@ private:
             }
             std::string orphan_sid;
             std::string orphan_cid;
+            Json stashed_event;
+            bool has_stashed = false;
             const Json* ev = msg.get("error");
             if (!ev || ev->type == Json::NUL) {
                 const Json* res = out.get("result");
@@ -1954,6 +2203,12 @@ private:
                     const Json* rsid = res->get("sessionId");
                     if (rsid && rsid->type == Json::STR && !rsid->s.empty()) {
                         std::lock_guard<std::mutex> lk(mu_);
+                        auto pe = pending_attach_events_.find(rsid->s);
+                        if (pe != pending_attach_events_.end()) {
+                            stashed_event = pe->second;
+                            has_stashed = true;
+                            pending_attach_events_.erase(pe);
+                        }
                         if (!conn->closed.load()) register_session_locked(rsid->s, conn);
                         else orphan_sid = rsid->s;
                     }
@@ -1968,6 +2223,10 @@ private:
                 }
             }
             if (!orphan_sid.empty()) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    pending_attach_events_.erase(orphan_sid);
+                }
                 Json params = Json::obj();
                 params.set("sessionId", Json::str(orphan_sid));
                 send_fire("Target.detachFromTarget", std::move(params));
@@ -1977,6 +2236,7 @@ private:
                 params.set("browserContextId", Json::str(orphan_cid));
                 send_fire("Target.disposeBrowserContext", std::move(params));
             }
+            if (has_stashed && !conn->closed.load() && conn->kind == "browser") conn->send_json(stashed_event);
             if (!conn->closed.load()) conn->send_json(out);
             return;
         }
@@ -1990,33 +2250,30 @@ private:
         const Json* sv = msg.get("sessionId");
         if (sv && sv->type == Json::STR) {
             std::string sid = sv->s;
-            std::shared_ptr<Client> owner;
+            std::vector<std::shared_ptr<Client>> owners;
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                auto it = session_owner_.find(sid);
-                if (it != session_owner_.end()) owner = it->second;
+                auto it = session_owners_.find(sid);
+                if (it != session_owners_.end()) owners.assign(it->second.begin(), it->second.end());
                 if (method == "Target.attachedToTarget") {
                     const Json* cv = params->get("sessionId");
-                    if (cv && cv->type == Json::STR && owner) register_session_locked(cv->s, owner);
+                    if (cv && cv->type == Json::STR && !cv->s.empty()) {
+                        for (auto& o : owners) add_owner_locked(cv->s, o);
+                    }
                 } else if (method == "Target.detachedFromTarget") {
                     const Json* cv = params->get("sessionId");
-                    if (cv && cv->type == Json::STR) {
-                        auto cit = session_owner_.find(cv->s);
-                        if (cit != session_owner_.end()) {
-                            auto oc = cit->second;
-                            session_owner_.erase(cit);
-                            oc->owned.erase(cv->s);
-                        }
-                    }
+                    if (cv && cv->type == Json::STR) forget_session_locked(cv->s);
                 }
             }
-            if (owner) {
-                if (owner->kind == "page" && sid == owner->main_session) {
-                    Json out = msg;
-                    out.erase("sessionId");
-                    owner->send_json(out);
-                } else {
-                    owner->send_json(msg);
+            if (!owners.empty()) {
+                for (auto& owner : owners) {
+                    if (owner->kind == "page" && sid == owner->main_session) {
+                        Json out = msg;
+                        out.erase("sessionId");
+                        owner->send_json(out);
+                    } else {
+                        owner->send_json(msg);
+                    }
                 }
             } else {
                 broadcast_browser(msg);
@@ -2025,39 +2282,41 @@ private:
         }
 
         // Browser top-level event (no sessionId)
-        std::shared_ptr<Client> target_owner;
-        size_t num_browser = 0;
+        std::vector<std::shared_ptr<Client>> deliver;
+        bool stashed = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            num_browser = browser_clients_.size();
             if (method == "Target.attachedToTarget") {
                 const Json* cv = params->get("sessionId");
                 if (cv && cv->type == Json::STR && !cv->s.empty()) {
-                    if (auto_attach_clients_.size() == 1) {
-                        target_owner = *auto_attach_clients_.begin();
-                        register_session_locked(cv->s, target_owner);
-                    } else if (browser_clients_.size() == 1) {
-                        target_owner = *browser_clients_.begin();
-                        register_session_locked(cv->s, target_owner);
+                    const std::string& csid = cv->s;
+                    auto it = session_owners_.find(csid);
+                    if (it != session_owners_.end() && !it->second.empty()) {
+                        deliver.assign(it->second.begin(), it->second.end());
+                    } else if (!auto_attach_clients_.empty()) {
+                        for (auto& c : auto_attach_clients_) {
+                            add_owner_locked(csid, c);
+                            deliver.push_back(c);
+                        }
+                    } else {
+                        // Arrived before the attachToTarget response that identifies
+                        // the owner: hold it until the response tells us who owns it.
+                        if (pending_attach_events_.size() >= 128) {
+                            pending_attach_events_.erase(pending_attach_events_.begin());
+                        }
+                        pending_attach_events_[csid] = msg;
+                        stashed = true;
                     }
                 }
             } else if (method == "Target.detachedFromTarget") {
                 const Json* cv = params->get("sessionId");
-                if (cv && cv->type == Json::STR) {
-                    auto cit = session_owner_.find(cv->s);
-                    if (cit != session_owner_.end()) {
-                        auto oc = cit->second;
-                        session_owner_.erase(cit);
-                        oc->owned.erase(cv->s);
-                    }
-                }
+                if (cv && cv->type == Json::STR) forget_session_locked(cv->s);
+            }
+            if (deliver.empty() && !stashed) {
+                for (auto& c : browser_clients_) deliver.push_back(c);
             }
         }
-        if (target_owner && num_browser > 1) {
-            target_owner->send_json(msg);
-        } else {
-            broadcast_browser(msg);
-        }
+        for (auto& c : deliver) c->send_json(msg);
     }
 };
 
@@ -2093,7 +2352,7 @@ static std::string inject_root_auth_banner(const std::string& body, const std::v
     return plain + "\n" + body;
 }
 
-static void proxy_http(sock_t client, const HttpRequest& req, const std::string& remote) {
+static bool proxy_http(sock_t client, const HttpRequest& req, const std::string& remote) {
     std::string req_path = strip_query(req.target);
     if (NO_FOCUS && req_path.rfind("/json/activate/", 0) == 0) {
         Json bf = Json::obj();
@@ -2103,8 +2362,9 @@ static void proxy_http(sock_t client, const HttpRequest& req, const std::string&
         bf.set("reason", Json::str("no_focus"));
         audit_event("cdp_blocked", bf);
         audit_http_req(remote, req.method, req.target, 200, "no_focus");
-        send_plain(client, 200, "OK", "Target activated", "", req.method != "HEAD");
-        return;
+        bool ka = client_wants_keepalive(req);
+        send_plain(client, 200, "OK", "Target activated", "", req.method != "HEAD", ka);
+        return ka;
     }
     std::string head = req.method + " " + req.target + " HTTP/1.1\r\n";
     bool has_cl = false;
@@ -2142,7 +2402,7 @@ static void proxy_http(sock_t client, const HttpRequest& req, const std::string&
     if (!ok) {
         audit_http_req(remote, req.method, req.target, 502, "upstream_error");
         send_plain(client, 502, "Bad Gateway", std::string("upstream debug port error: ") + err, "", req.method != "HEAD");
-        return;
+        return false;
     }
 
     std::string fallback_host = "127.0.0.1:" + std::to_string(LISTEN_PORT);
@@ -2170,11 +2430,13 @@ static void proxy_http(sock_t client, const HttpRequest& req, const std::string&
     if (req_path == "/") {
         out += std::string("X-CDP-Daemon-Auth: ") + (AUTH_TOKEN.empty() ? "off" : "on") + "\r\n";
     }
+    bool keep_alive = client_wants_keepalive(req);
     out += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-    out += "Connection: close\r\n\r\n";
+    out += keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
     if (req.method != "HEAD") out += body;
-    socket_write_all(client, out);
+    bool sent = socket_write_all(client, out);
     audit_http_req(remote, req.method, req.target, resp.status);
+    return keep_alive && sent;
 }
 
 static void handle_ws(sock_t& client, const HttpRequest& req, std::string& leftover,
@@ -2253,6 +2515,7 @@ static void handle_ws(sock_t& client, const HttpRequest& req, std::string& lefto
             while (ws_try_pop(buf, fr)) {
                 if (fr.opcode == 0x8) {
                     conn->wsconn.send_close(1000, "");
+                    conn->wsconn.drain(200);
                     goto done;
                 }
                 if (fr.opcode == 0x9) {
@@ -2270,11 +2533,13 @@ static void handle_ws(sock_t& client, const HttpRequest& req, std::string& lefto
                     }
                 } else {
                     conn->wsconn.send_close(1002, "protocol error");
+                    conn->wsconn.drain(200);
                     goto done;
                 }
             }
         } catch (const WsTooLargeException&) {
             conn->wsconn.send_close(1009, "message too big");
+            conn->wsconn.drain(200);
             break;
         } catch (...) {
             break;
@@ -2286,35 +2551,50 @@ static void handle_ws(sock_t& client, const HttpRequest& req, std::string& lefto
     }
 done:
     upstream->cleanup_client(conn);
+    conn->wsconn.shutdown_and_join();
+    conn.reset();
 }
 
+static std::atomic<int> g_active_conns{0};
+static const int MAX_ACTIVE_CONNS = 512;
+
 static void handle_connection(sock_t client, const std::string& remote, Upstream* upstream) {
+    struct ConnGuard {
+        ~ConnGuard() { g_active_conns.fetch_sub(1); }
+    };
+    if (g_active_conns.fetch_add(1) + 1 > MAX_ACTIVE_CONNS) {
+        g_active_conns.fetch_sub(1);
+        SOCK_CLOSE(client);
+        return;
+    }
+    ConnGuard guard;
     try {
         std::string buf;
-        HttpRequest req;
-        int err_status = 0;
-        if (!read_http_request(client, buf, req, err_status)) {
-            if (err_status != 0) {
-                audit_http_req(remote, req.method, req.target, err_status,
-                               err_status == 413 ? "payload_too_large" : "bad_request");
-                send_plain(client, err_status, reason_for(err_status),
-                           err_status == 413 ? "payload too large" : "bad request", "", req.method != "HEAD");
+        for (;;) {
+            HttpRequest req;
+            int err_status = 0;
+            if (!read_http_request(client, buf, req, err_status)) {
+                if (err_status != 0) {
+                    audit_http_req(remote, req.method, req.target, err_status,
+                                   err_status == 413 ? "payload_too_large" : "bad_request");
+                    send_plain(client, err_status, reason_for(err_status),
+                               err_status == 413 ? "payload too large" : "bad request", "", req.method != "HEAD");
+                }
+                break;
             }
-            SOCK_CLOSE(client);
-            return;
-        }
-        SecurityReject rej;
-        if (!security_check(req, rej)) {
-            audit_http_req(remote, req.method, req.target, rej.status, rej.reason);
-            send_plain(client, rej.status, reason_for(rej.status), rej.message, rej.extra_headers, req.method != "HEAD");
-            SOCK_CLOSE(client);
-            return;
-        }
-        std::string upgrade = to_lower(trim(get_header(req.headers, "upgrade")));
-        if (req.method == "GET" && upgrade == "websocket") {
-            handle_ws(client, req, buf, upstream, remote);
-        } else {
-            proxy_http(client, req, remote);
+            SecurityReject rej;
+            if (!security_check(req, rej)) {
+                audit_http_req(remote, req.method, req.target, rej.status, rej.reason);
+                send_plain(client, rej.status, reason_for(rej.status), rej.message, rej.extra_headers, req.method != "HEAD");
+                break;
+            }
+            std::string upgrade = to_lower(trim(get_header(req.headers, "upgrade")));
+            if (req.method == "GET" && upgrade == "websocket") {
+                handle_ws(client, req, buf, upstream, remote);
+                break;
+            }
+            bool keep = proxy_http(client, req, remote);
+            if (!keep) break;
         }
     } catch (...) {
         // swallow connection-level errors
@@ -2483,12 +2763,20 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    sock_t server = INVALID_SOCK;
+    try {
+        server = listen_tcp(LISTEN_HOST, LISTEN_PORT);
+    } catch (const std::exception& e) {
+        log_err_line("[daemon] listen failed: %s", e.what());
+        return 1;
+    }
     log_line("[daemon] connecting ws://127.0.0.1:%d%s ...", BROWSER_PORT, BROWSER_WS_PATH.c_str());
     std::unique_ptr<Upstream> upstream;
     try {
         upstream = std::make_unique<Upstream>(BROWSER_PORT, BROWSER_WS_PATH, CONNECT_TIMEOUT_MS);
     } catch (const std::exception& e) {
         log_err_line("[daemon] connect failed: %s", e.what());
+        SOCK_CLOSE(server);
         return 1;
     }
     if (!AUTH_TOKEN.empty()) {
@@ -2507,15 +2795,6 @@ int main(int argc, char** argv) {
              LISTEN_HOST.c_str(), LISTEN_PORT,
              AUTH_TOKEN.empty() ? "auth OFF" : "Bearer auth ON");
 
-    sock_t server = INVALID_SOCK;
-    try {
-        server = listen_tcp(LISTEN_HOST, LISTEN_PORT);
-    } catch (const std::exception& e) {
-        log_err_line("[daemon] listen failed: %s", e.what());
-        // Upstream's reader thread is still running; avoid terminating via ~thread().
-        std::_Exit(1);
-    }
-
     for (;;) {
         sockaddr_storage ss{};
 #ifdef _WIN32
@@ -2530,6 +2809,7 @@ int main(int argc, char** argv) {
 #endif
             continue;
         }
+        set_nodelay(c);
         std::string remote = sockaddr_to_ip(ss);
         try {
             std::thread([c, remote, up = upstream.get()] { handle_connection(c, remote, up); }).detach();
