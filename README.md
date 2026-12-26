@@ -102,25 +102,25 @@ const browser = await chromium.connectOverCDP("http://127.0.0.1:9411", { headers
 任何 HTTP 方法/路径都原样转发给浏览器，状态码、响应体格式与浏览器一致；只做三件事：
 1. 把响应里的浏览器地址（`127.0.0.1:<浏览器端口>` / `localhost:<浏览器端口>` / `[::1]:<浏览器端口>`）改写为客户端请求守护进程时使用的 `Host`，使返回的 `webSocketDebuggerUrl` / `devtoolsFrontendUrl` 指向守护进程（包括局域网 IP 访问场景）。
 2. 对 `GET /` 注入一行当前鉴权开关状态提示（`Auth: ON` / `Auth: OFF`）以及 `--token` / `CDP_DAEMON_TOKEN` / `Authorization: Bearer <key>` 提示，并附加响应头 `X-CDP-Daemon-Auth: on|off`。
-3. **`/json/version` 404 兜底**：Edge 的 edge://inspect「允许远程调试」通道只接受 DevTools WebSocket，对任何 HTTP 请求（包括 `/json/version`）都返回 `404`。当上游对 `GET`/`HEAD /json/version` 返回 `404` 时，守护进程本地合成一份 `200 application/json`：`webSocketDebuggerUrl` 指向本守护进程（`ws://<请求 Host>/devtools/browser/<uuid>`），`Browser` / `Protocol-Version` / `User-Agent` / `V8-Version` / `WebKit-Version` 取自上游 `Browser.getVersion`（失败则省略，仍返回 `webSocketDebuggerUrl`）。这样 `chromium.connectOverCDP("http://<host>:<port>")` 等先取 `/json/version` 的客户端可以直接连；上游正常提供 HTTP 时（常规 `--remote-debugging-port`）仍原样透传。
+3. **Edge 调试通道 HTTP 404 兜底**：Edge 的 edge://inspect「允许远程调试」通道只接受 DevTools WebSocket，对任何 HTTP 请求（包括 `/json/version`、`/json/list`、`/json/new` 等）都返回 `404`。当上游对这些标准调试 HTTP 路径返回 `404` 时，守护进程改用浏览器级 CDP 在本地合成完整接口：`/json/version` 由 `Browser.getVersion` 合成；`/json/list`、`/json` 由 `Target.getTargets` 合成（过滤 `tab`/`browser`，每个 target 的 `webSocketDebuggerUrl` 指向本守护进程 `/devtools/page/<id>`）；`/json/new` 调 `Target.createTarget`；`/json/activate/<id>` 调 `Target.activateTarget`；`/json/close/<id>` 调 `Target.closeTarget`；`/json/protocol` 返回 `version` + `Schema.getDomains` 的 domains 骨架；`/` 返回 HTML 首页。所有地址都按客户端请求的 `Host` 改写。这样 `chromium.connectOverCDP("http://<host>:<port>")`、Puppeteer 等标准 CDP 客户端可以直接连接；上游正常提供 HTTP 时（常规 `--remote-debugging-port`）仍原样透传。
 
 浏览器提供的标准接口例如：
 
 | 路径 | 说明 |
 | --- | --- |
-| `GET /` | 浏览器调试端口首页（附加鉴权状态提示与 `X-CDP-Daemon-Auth` 响应头） |
-| `GET /json/version` | 浏览器版本信息 + `webSocketDebuggerUrl`（已改写指向 daemon；上游 404 时本地合成） |
-| `GET /json/list`、`GET /json` | target 列表 + 每个 target 的 `webSocketDebuggerUrl`（已改写） |
-| `GET /json/protocol` | CDP 协议定义 |
-| `PUT /json/new?url=...` | 新建标签页 |
-| `GET /json/activate/<id>` | 激活标签页（`--no-focus` 时本地屏蔽不转发） |
-| `GET /json/close/<id>` | 关闭标签页 |
+| `GET /` | 浏览器调试端口首页（附加鉴权状态提示与 `X-CDP-Daemon-Auth` 响应头；上游 404 时本地合成 HTML 首页） |
+| `GET /json/version` | 浏览器版本信息 + `webSocketDebuggerUrl`（已改写指向 daemon；上游 404 时由 `Browser.getVersion` 本地合成） |
+| `GET /json/list`、`GET /json` | target 列表 + 每个 target 的 `webSocketDebuggerUrl`（已改写；上游 404 时由 `Target.getTargets` 本地合成） |
+| `GET /json/protocol` | CDP 协议定义（上游 404 时合成含 `version` 与 `Schema.getDomains` domains 的 JSON） |
+| `PUT /json/new?url=...`（兼容 `GET`） | 新建标签页（上游 404 时由 `Target.createTarget` 合成；`--no-focus` 注入 `background:true`） |
+| `GET /json/activate/<id>` | 激活标签页（`--no-focus` 时本地屏蔽不转发；上游 404 时由 `Target.activateTarget` 合成） |
+| `GET /json/close/<id>` | 关闭标签页（上游 404 时由 `Target.closeTarget` 合成） |
 
 HTTP 代理保护：
 - 支持 `Transfer-Encoding: chunked` 请求体转发；
 - 请求体与响应体上限均为 **64 MB**（超限返回 `413`）；
 - 重复或非法的 `Content-Length` 返回 `400`；
-- 浏览器不支持的路径原样返回 `404`（唯一例外：上游对 `GET`/`HEAD /json/version` 返回 `404` 时由守护进程本地合成 `200`，见上）。
+- 浏览器不支持的路径原样返回 `404`；当上游对上述标准调试 HTTP 路径返回 `404` 时（Edge edge://inspect 通道），由守护进程本地合成 `200`（不存在的 target 返回 `404`），见上。
 
 ### WebSocket：标准 CDP 端点
 

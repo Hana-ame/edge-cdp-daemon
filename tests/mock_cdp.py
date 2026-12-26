@@ -182,7 +182,13 @@ def handle(msg):
         with STATE_LOCK:
             STATE["browser_close_count"] += 1
         return {}
-    if m in ("Target.activateTarget", "Page.bringToFront"):
+    if m == "Target.activateTarget":
+        if not any(t["targetId"] == p.get("targetId") for t in STATE["targets"]):
+            raise MockError(-32000, "No target with given id")
+        with STATE_LOCK:
+            STATE["activate_count"] += 1
+        return {}
+    if m == "Page.bringToFront":
         with STATE_LOCK:
             STATE["activate_count"] += 1
         return {}
@@ -252,8 +258,9 @@ def handle(msg):
         return obj
     if m == "Target.closeTarget":
         tid = p.get("targetId")
+        found = any(t["targetId"] == tid for t in STATE["targets"])
         STATE["targets"] = [t for t in STATE["targets"] if t["targetId"] != tid]
-        return {"success": True}
+        return {"success": found}
     if m == "Page.navigate":
         tid = STATE["sessions"].get(sid)
         for t in STATE["targets"]:

@@ -2352,6 +2352,53 @@ static std::string inject_root_auth_banner(const std::string& body, const std::v
     return plain + "\n" + body;
 }
 
+static std::string query_param(const std::string& target, const std::string& key) {
+    size_t q = target.find('?');
+    if (q == std::string::npos) return "";
+    size_t i = q + 1;
+    while (i <= target.size()) {
+        size_t amp = target.find('&', i);
+        if (amp == std::string::npos) amp = target.size();
+        std::string part = target.substr(i, amp - i);
+        size_t eq = part.find('=');
+        std::string k = (eq == std::string::npos) ? part : part.substr(0, eq);
+        if (k == key) {
+            std::string v = (eq == std::string::npos) ? "" : part.substr(eq + 1);
+            for (char& c : v) if (c == '+') c = ' ';
+            return url_decode(v);
+        }
+        if (amp >= target.size()) break;
+        i = amp + 1;
+    }
+    return "";
+}
+
+static Json synth_target_entry(const Json& ti, const std::string& req_host) {
+    auto s = [&](const char* key) -> std::string {
+        const Json* v = ti.get(key);
+        return (v && v->type == Json::STR) ? v->s : "";
+    };
+    std::string id = s("targetId");
+    if (id.empty()) id = s("id");
+    Json e = Json::obj();
+    e.set("description", Json::str(s("description")));
+    e.set("devtoolsFrontendUrl", Json::str("devtools://devtools/bundled/inspector.html?ws=" + req_host + "/devtools/page/" + id));
+    e.set("id", Json::str(id));
+    e.set("title", Json::str(s("title")));
+    e.set("type", Json::str(s("type")));
+    e.set("url", Json::str(s("url")));
+    e.set("webSocketDebuggerUrl", Json::str("ws://" + req_host + "/devtools/page/" + id));
+    const Json* attached = ti.get("attached");
+    if (attached && attached->type == Json::BOOL) e.set("attached", Json::boolean(attached->b));
+    const Json* opener = ti.get("openerId");
+    if (opener && opener->type == Json::STR && !opener->s.empty()) e.set("openerId", Json::str(opener->s));
+    const Json* ctx = ti.get("browserContextId");
+    if (ctx && ctx->type == Json::STR && !ctx->s.empty()) e.set("browserContextId", Json::str(ctx->s));
+    const Json* cao = ti.get("canAccessOpener");
+    if (cao && cao->type == Json::BOOL) e.set("canAccessOpener", Json::boolean(cao->b));
+    return e;
+}
+
 static std::string synth_json_version(const std::string& req_host, Upstream* upstream) {
     Json v = Json::obj();
     v.set("webSocketDebuggerUrl", Json::str("ws://" + req_host + BROWSER_WS_PATH));
@@ -2372,6 +2419,126 @@ static std::string synth_json_version(const std::string& req_host, Upstream* ups
         }
     }
     return v.dump();
+}
+
+static Json synth_json_list(const std::string& req_host, Upstream* upstream) {
+    Json arr = Json::arr();
+    if (!upstream) return arr;
+    try {
+        Json r = upstream->invoke("Target.getTargets", Json::obj(), 5000);
+        const Json* infos = r.get("targetInfos");
+        if (infos && infos->type == Json::ARR) {
+            for (const Json& ti : infos->a) {
+                const Json* tp = ti.get("type");
+                if (tp && tp->type == Json::STR && (tp->s == "tab" || tp->s == "browser")) continue;
+                arr.a.push_back(synth_target_entry(ti, req_host));
+            }
+        }
+    } catch (...) {
+        // Empty list is still valid JSON; the browser WS itself is the source of truth.
+    }
+    return arr;
+}
+
+static std::string synth_json_protocol(Upstream* upstream) {
+    std::string major = "1", minor = "3";
+    Json domains = Json::arr();
+    if (upstream) {
+        try {
+            Json r = upstream->invoke("Browser.getVersion", Json::obj(), 3000);
+            const Json* pv = r.get("protocolVersion");
+            if (pv && pv->type == Json::STR && !pv->s.empty()) {
+                size_t dot = pv->s.find('.');
+                if (dot == std::string::npos) major = pv->s;
+                else { major = pv->s.substr(0, dot); minor = pv->s.substr(dot + 1); }
+            }
+        } catch (...) {}
+        try {
+            Json r = upstream->invoke("Schema.getDomains", Json::obj(), 3000);
+            const Json* ds = r.get("domains");
+            if (ds && ds->type == Json::ARR) {
+                for (const Json& d : ds->a) {
+                    const Json* nm = d.get("name");
+                    if (!nm || nm->type != Json::STR || nm->s.empty()) continue;
+                    Json x = Json::obj();
+                    x.set("domain", Json::str(nm->s));
+                    x.set("description", Json::str(""));
+                    x.set("experimental", Json::boolean(false));
+                    x.set("deprecated", Json::boolean(false));
+                    const Json* vr = d.get("version");
+                    if (vr && vr->type == Json::STR && !vr->s.empty()) x.set("version", Json::str(vr->s));
+                    domains.a.push_back(x);
+                }
+            }
+        } catch (...) {}
+    }
+    Json ver = Json::obj();
+    ver.set("major", Json::str(major));
+    ver.set("minor", Json::str(minor));
+    Json obj = Json::obj();
+    obj.set("version", ver);
+    obj.set("domains", domains);
+    return obj.dump();
+}
+
+static bool synth_json_new(const std::string& req_host, const std::string& url, Upstream* upstream,
+                           int& out_status, std::string& out_body) {
+    if (!upstream) { out_status = 502; out_body = "upstream unavailable"; return false; }
+    try {
+        std::string u = url.empty() ? "about:blank" : url;
+        Json p = Json::obj();
+        p.set("url", Json::str(u));
+        if (NO_FOCUS) p.set("background", Json::boolean(true));
+        Json r = upstream->invoke("Target.createTarget", std::move(p), 15000);
+        const Json* tv = r.get("targetId");
+        std::string id = (tv && tv->type == Json::STR) ? tv->s : "";
+        if (id.empty()) throw std::runtime_error("createTarget returned no targetId");
+        Json ti = Json::obj();
+        ti.set("targetId", Json::str(id));
+        ti.set("type", Json::str("page"));
+        ti.set("title", Json::str(""));
+        ti.set("url", Json::str(u));
+        out_status = 200;
+        out_body = synth_target_entry(ti, req_host).dump();
+        return true;
+    } catch (const std::exception& e) {
+        out_status = 500;
+        out_body = std::string("Failed to create target: ") + e.what();
+        return false;
+    }
+}
+
+static bool synth_json_activate(const std::string& id, Upstream* upstream) {
+    if (!upstream) return false;
+    try {
+        Json p = Json::obj();
+        p.set("targetId", Json::str(id));
+        upstream->invoke("Target.activateTarget", std::move(p), 5000);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+static bool synth_json_close(const std::string& id, Upstream* upstream) {
+    if (!upstream) return false;
+    try {
+        Json p = Json::obj();
+        p.set("targetId", Json::str(id));
+        Json r = upstream->invoke("Target.closeTarget", std::move(p), 10000);
+        const Json* ok = r.get("success");
+        return ok && ok->type == Json::BOOL && ok->b;
+    } catch (...) {
+        return false;
+    }
+}
+
+static std::string synth_root_html(const std::string& req_host) {
+    return "<!doctype html><html><head><meta charset=\"utf-8\"><title>Inspectable pages</title></head>"
+           "<body><h1>Inspectable pages</h1>"
+           "<p><a href=\"http://" + req_host + "/json/version\">/json/version</a></p>"
+           "<p><a href=\"http://" + req_host + "/json/list\">/json/list</a></p>"
+           "</body></html>";
 }
 
 static bool proxy_http(sock_t client, const HttpRequest& req, const std::string& remote, Upstream* upstream) {
@@ -2432,23 +2599,85 @@ static bool proxy_http(sock_t client, const HttpRequest& req, const std::string&
     if (req_host.empty()) req_host = fallback_host;
 
     // Edge's "Allow remote debugging" channel (edge://inspect) accepts only the
-    // DevTools WebSocket and returns 404 for every HTTP endpoint, including
-    // /json/version. Answer that one locally so browserURL / connectOverCDP
-    // clients can still discover webSocketDebuggerUrl; if upstream does serve
-    // HTTP (normal --remote-debugging-port), its response is passed through.
-    if (resp.status == 404 && req_path == "/json/version" &&
-        (req.method == "GET" || req.method == "HEAD")) {
-        std::string sbody = synth_json_version(req_host, upstream);
-        bool ka = client_wants_keepalive(req);
-        std::string out = "HTTP/1.1 200 OK\r\n"
-                          "Content-Type: application/json; charset=UTF-8\r\n"
-                          "Cache-Control: no-cache\r\n"
-                          "Content-Length: " + std::to_string(sbody.size()) + "\r\n";
-        out += ka ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
-        if (req.method != "HEAD") out += sbody;
-        bool sent = socket_write_all(client, out);
-        audit_http_req(remote, req.method, req.target, 200, "synthesized");
-        return ka && sent;
+    // DevTools WebSocket and returns 404 for every HTTP endpoint. Answer the standard
+    // discovery/control API locally from browser-level CDP so browserURL /
+    // connectOverCDP / Puppeteer / DevTools clients keep working; if upstream does
+    // serve HTTP (normal --remote-debugging-port), its response is passed through.
+    if (resp.status == 404) {
+        bool handled = false;
+        int syn_status = 200;
+        std::string syn_reason = "OK";
+        std::string syn_ctype;
+        std::string sbody;
+        bool m_get_head = (req.method == "GET" || req.method == "HEAD");
+        if (m_get_head && req_path == "/json/version") {
+            sbody = synth_json_version(req_host, upstream);
+            syn_ctype = "application/json; charset=UTF-8";
+            handled = true;
+        } else if (m_get_head && (req_path == "/json" || req_path == "/json/list")) {
+            sbody = synth_json_list(req_host, upstream).dump();
+            syn_ctype = "application/json; charset=UTF-8";
+            handled = true;
+        } else if (m_get_head && req_path == "/json/protocol") {
+            sbody = synth_json_protocol(upstream);
+            syn_ctype = "application/json; charset=UTF-8";
+            handled = true;
+        } else if ((req.method == "PUT" || req.method == "GET") && req_path == "/json/new") {
+            std::string url = query_param(req.target, "url");
+            if (!synth_json_new(req_host, url, upstream, syn_status, sbody)) {
+                syn_reason = (syn_status == 500) ? "Internal Server Error" : "Bad Gateway";
+                syn_ctype = "text/plain; charset=UTF-8";
+            } else {
+                syn_ctype = "application/json; charset=UTF-8";
+            }
+            handled = true;
+        } else if (req.method == "GET" && req_path.rfind("/json/activate/", 0) == 0 &&
+                   req_path.size() > std::strlen("/json/activate/")) {
+            std::string id = url_decode(req_path.substr(std::strlen("/json/activate/")));
+            if (synth_json_activate(id, upstream)) {
+                sbody = "Target activated";
+                syn_ctype = "text/plain; charset=UTF-8";
+            } else {
+                syn_status = 404;
+                syn_reason = "Not Found";
+                sbody = "No such target id: " + id;
+                syn_ctype = "text/plain; charset=UTF-8";
+            }
+            handled = true;
+        } else if (req.method == "GET" && req_path.rfind("/json/close/", 0) == 0 &&
+                   req_path.size() > std::strlen("/json/close/")) {
+            std::string id = url_decode(req_path.substr(std::strlen("/json/close/")));
+            if (synth_json_close(id, upstream)) {
+                sbody = "Target is closing";
+                syn_ctype = "text/plain; charset=UTF-8";
+            } else {
+                syn_status = 404;
+                syn_reason = "Not Found";
+                sbody = "No such target id: " + id;
+                syn_ctype = "text/plain; charset=UTF-8";
+            }
+            handled = true;
+        } else if (m_get_head && req_path == "/") {
+            std::vector<Header> no_hdrs;
+            sbody = inject_root_auth_banner(synth_root_html(req_host), no_hdrs);
+            syn_ctype = "text/html; charset=UTF-8";
+            handled = true;
+        }
+        if (handled) {
+            bool ka = client_wants_keepalive(req);
+            std::string out = "HTTP/1.1 " + std::to_string(syn_status) + " " + syn_reason + "\r\n";
+            out += "Content-Type: " + syn_ctype + "\r\n";
+            out += "Cache-Control: no-cache\r\n";
+            if (req_path == "/") {
+                out += std::string("X-CDP-Daemon-Auth: ") + (AUTH_TOKEN.empty() ? "off" : "on") + "\r\n";
+            }
+            out += "Content-Length: " + std::to_string(sbody.size()) + "\r\n";
+            out += ka ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
+            if (req.method != "HEAD") out += sbody;
+            bool sent = socket_write_all(client, out);
+            audit_http_req(remote, req.method, req.target, syn_status, "synthesized");
+            return ka && sent;
+        }
     }
 
     std::string body = resp.body;

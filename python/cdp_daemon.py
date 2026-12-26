@@ -51,7 +51,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 # 本地代理会让 127.0.0.1 连接被转发出去
 for _k in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
@@ -907,6 +907,23 @@ def _inject_root_auth_banner(body_bytes, resp_headers):
     return (plain + "\n").encode("utf-8") + body_bytes
 
 
+def _synth_target_entry(t, req_host):
+    tid = str(t.get("targetId") or t.get("id") or "")
+    entry = {
+        "description": t.get("description", ""),
+        "devtoolsFrontendUrl": f"devtools://devtools/bundled/inspector.html?ws={req_host}/devtools/page/{tid}",
+        "id": tid,
+        "title": t.get("title", ""),
+        "type": t.get("type", ""),
+        "url": t.get("url", ""),
+        "webSocketDebuggerUrl": f"ws://{req_host}/devtools/page/{tid}",
+    }
+    for k in ("attached", "openerId", "browserContextId", "canAccessOpener"):
+        if k in t and t[k] is not None:
+            entry[k] = t[k]
+    return entry
+
+
 def _synth_json_version(req_host):
     """Build /json/version locally when the browser keeps HTTP closed (Edge remote-debugging)."""
     body = {"webSocketDebuggerUrl": f"ws://{req_host}{BROWSER_WS_PATH}"}
@@ -922,6 +939,97 @@ def _synth_json_version(req_host):
     except Exception:  # noqa: BLE001
         pass  # metadata is best-effort; webSocketDebuggerUrl alone is enough for CDP clients
     return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _synth_json_list(req_host):
+    items = []
+    try:
+        if upstream is not None:
+            r = upstream.invoke("Target.getTargets", {}, timeout=5.0) or {}
+            for t in r.get("targetInfos") or []:
+                if isinstance(t, dict) and t.get("type") not in ("tab", "browser"):
+                    items.append(_synth_target_entry(t, req_host))
+    except Exception:  # noqa: BLE001
+        pass
+    return json.dumps(items, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _synth_json_protocol():
+    major, minor = "1", "3"
+    domains = []
+    if upstream is not None:
+        try:
+            ver = upstream.invoke("Browser.getVersion", {}, timeout=3.0) or {}
+            pv = ver.get("protocolVersion")
+            if isinstance(pv, str) and pv:
+                if "." in pv:
+                    major, minor = pv.split(".", 1)
+                else:
+                    major = pv
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            r = upstream.invoke("Schema.getDomains", {}, timeout=3.0) or {}
+            for d in r.get("domains") or []:
+                if isinstance(d, dict) and isinstance(d.get("name"), str) and d["name"]:
+                    x = {"domain": d["name"], "description": "",
+                         "experimental": False, "deprecated": False}
+                    if isinstance(d.get("version"), str) and d["version"]:
+                        x["version"] = d["version"]
+                    domains.append(x)
+        except Exception:  # noqa: BLE001
+            pass
+    return json.dumps({"version": {"major": major, "minor": minor}, "domains": domains},
+                      ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _synth_json_new(req_host, url):
+    u = url or "about:blank"
+    try:
+        if upstream is None:
+            raise RuntimeError("upstream unavailable")
+        params = {"url": u}
+        if NO_FOCUS:
+            params["background"] = True
+        r = upstream.invoke("Target.createTarget", params, timeout=15.0) or {}
+        tid = r.get("targetId")
+        if not isinstance(tid, str) or not tid:
+            raise RuntimeError("createTarget returned no targetId")
+        entry = _synth_target_entry({"targetId": tid, "type": "page", "title": "", "url": u}, req_host)
+        return 200, "OK", "application/json; charset=UTF-8", json.dumps(
+            entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except Exception as e:  # noqa: BLE001
+        return 500, "Internal Server Error", "text/plain; charset=UTF-8", f"Failed to create target: {e}".encode()
+
+
+def _synth_activate(tid):
+    try:
+        if upstream is None:
+            return False
+        upstream.invoke("Target.activateTarget", {"targetId": tid}, timeout=5.0)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _synth_close(tid):
+    try:
+        if upstream is None:
+            return False
+        r = upstream.invoke("Target.closeTarget", {"targetId": tid}, timeout=10.0) or {}
+        return r.get("success") is True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _synth_root_html(req_host):
+    return (
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Inspectable pages</title></head>"
+        "<body><h1>Inspectable pages</h1>"
+        f"<p><a href=\"http://{req_host}/json/version\">/json/version</a></p>"
+        f"<p><a href=\"http://{req_host}/json/list\">/json/list</a></p>"
+        "</body></html>"
+    ).encode("utf-8")
 
 
 class QuietHTTPServer(ThreadingHTTPServer):
@@ -1042,6 +1150,44 @@ class Handler(BaseHTTPRequestHandler):
             self.rfile.read(2)  # trailing CRLF
         return b"".join(chunks)
 
+    def _synth_http_response(self, req_path, req_host):
+        """上游 HTTP 全 404 时，用浏览器级 CDP 本地合成标准调试 HTTP 接口。返回 (status, reason, headers, body) 或 None。"""
+        method = self.command
+        ctype = "application/json; charset=UTF-8"
+        status, reason = 200, "OK"
+        if method in ("GET", "HEAD") and req_path == "/json/version":
+            body = _synth_json_version(req_host)
+        elif method in ("GET", "HEAD") and req_path in ("/json", "/json/list"):
+            body = _synth_json_list(req_host)
+        elif method in ("GET", "HEAD") and req_path == "/json/protocol":
+            body = _synth_json_protocol()
+        elif method in ("PUT", "GET") and req_path == "/json/new":
+            q = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            url = q.get("url", ["about:blank"])[0]
+            status, reason, ctype, body = _synth_json_new(req_host, url)
+        elif method == "GET" and req_path.startswith("/json/activate/") and len(req_path) > len("/json/activate/"):
+            tid = unquote(req_path[len("/json/activate/"):])
+            ctype = "text/plain; charset=UTF-8"
+            if _synth_activate(tid):
+                body = b"Target activated"
+            else:
+                status, reason = 404, "Not Found"
+                body = ("No such target id: " + tid).encode("utf-8")
+        elif method == "GET" and req_path.startswith("/json/close/") and len(req_path) > len("/json/close/"):
+            tid = unquote(req_path[len("/json/close/"):])
+            ctype = "text/plain; charset=UTF-8"
+            if _synth_close(tid):
+                body = b"Target is closing"
+            else:
+                status, reason = 404, "Not Found"
+                body = ("No such target id: " + tid).encode("utf-8")
+        elif method in ("GET", "HEAD") and req_path == "/":
+            ctype = "text/html; charset=UTF-8"
+            body = _synth_root_html(req_host)
+        else:
+            return None
+        return status, reason, [("Content-Type", ctype), ("Cache-Control", "no-cache")], body
+
     def _proxy_http(self):
         """透明代理到浏览器调试 HTTP 端口；仅把响应里的 WebSocket/调试 URL 改写到本机地址。"""
         req_path = _path_only(self.path)
@@ -1104,14 +1250,14 @@ class Handler(BaseHTTPRequestHandler):
         req_host = (self.headers.get("Host") or fallback_host).strip()
 
         # Edge 的 edge://inspect「允许远程调试」通道只接受 DevTools WebSocket，所有 HTTP
-        # 接口（含 /json/version）一律 404。这里仅在该路径上游 404 时本地合成版本信息，
-        # 让 browserURL / connectOverCDP 客户端能拿到指向本 daemon 的 webSocketDebuggerUrl；
-        # 若上游本身提供 HTTP（常规 --remote-debugging-port），仍原样透传。
-        if status == 404 and req_path == "/json/version" and self.command in ("GET", "HEAD"):
-            rewritten = _synth_json_version(req_host)
-            status, reason = 200, "OK"
-            resp_headers = [("Content-Type", "application/json; charset=UTF-8"),
-                            ("Cache-Control", "no-cache")]
+        # 接口一律 404。上游 404 时按浏览器级 CDP 本地合成完整标准 HTTP 发现/控制接口：
+        # /json/version、/json/list(/json)、/json/protocol、/json/new、/json/activate/<id>、
+        # /json/close/<id>、/；若上游本身提供 HTTP（常规 --remote-debugging-port），仍原样透传。
+        syn = None
+        if status == 404:
+            syn = self._synth_http_response(req_path, req_host)
+        if syn is not None:
+            status, reason, resp_headers, rewritten = syn
         else:
             rewritten = data
             for old in (f"127.0.0.1:{BROWSER_PORT}", f"localhost:{BROWSER_PORT}", f"[::1]:{BROWSER_PORT}"):
@@ -1135,7 +1281,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(rewritten)
         except OSError:
             pass
-        self._audit_http(status)
+        self._audit_http(status, reason="synthesized" if syn is not None else None)
 
     # ---- HTTP 方法：统一安全门禁后全部透明代理（浏览器调试端口有的接口这里都有，没有的也没有） ----
     def do_GET(self):

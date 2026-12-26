@@ -989,11 +989,28 @@ function replaceBufAll(buf, fromStr, toStr) {
   return Buffer.from(buf.toString("latin1").split(fromStr).join(toStr), "latin1");
 }
 
+function synthTargetEntry(t, reqHost) {
+  const tid = String(t.targetId || t.id || "");
+  const entry = {
+    description: t.description || "",
+    devtoolsFrontendUrl: `devtools://devtools/bundled/inspector.html?ws=${reqHost}/devtools/page/${tid}`,
+    id: tid,
+    title: t.title || "",
+    type: t.type || "",
+    url: t.url || "",
+    webSocketDebuggerUrl: `ws://${reqHost}/devtools/page/${tid}`,
+  };
+  for (const k of ["attached", "openerId", "browserContextId", "canAccessOpener"]) {
+    if (t[k] !== undefined && t[k] !== null) entry[k] = t[k];
+  }
+  return entry;
+}
+
 // Edge's edge://inspect "Allow remote debugging" channel only serves the DevTools
-// WebSocket and answers 404 to every HTTP endpoint. Build /json/version locally when
-// upstream returns 404, so browserURL / connectOverCDP clients can still discover
-// webSocketDebuggerUrl pointing at this daemon. Upstream responses are still
-// passed through untouched when the browser does serve HTTP.
+// WebSocket and answers 404 to every HTTP endpoint. Synthesize the standard HTTP
+// discovery/control API from browser-level CDP whenever upstream returns 404, so
+// browserURL / connectOverCDP / Puppeteer / DevTools clients keep working. Normal
+// browsers that serve HTTP (--remote-debugging-port) are still passed through.
 async function synthJsonVersion(reqHost) {
   const body = { webSocketDebuggerUrl: `ws://${reqHost}${BROWSER_WS_PATH}` };
   try {
@@ -1006,6 +1023,142 @@ async function synthJsonVersion(reqHost) {
     }
   } catch { /* metadata is best-effort; webSocketDebuggerUrl alone is enough for CDP clients */ }
   return JSON.stringify(body);
+}
+
+async function synthJsonList(reqHost) {
+  const items = [];
+  try {
+    if (upstream) {
+      const r = (await upstream.invoke("Target.getTargets", {}, 5000)) || {};
+      for (const t of r.targetInfos || []) {
+        if (t && t.type !== "tab" && t.type !== "browser") items.push(synthTargetEntry(t, reqHost));
+      }
+    }
+  } catch { /* empty list is still valid JSON */ }
+  return JSON.stringify(items);
+}
+
+async function synthJsonProtocol() {
+  let major = "1";
+  let minor = "3";
+  const domains = [];
+  if (upstream) {
+    try {
+      const ver = (await upstream.invoke("Browser.getVersion", {}, 3000)) || {};
+      const pv = ver.protocolVersion;
+      if (typeof pv === "string" && pv) {
+        const i = pv.indexOf(".");
+        if (i >= 0) { major = pv.slice(0, i); minor = pv.slice(i + 1); } else major = pv;
+      }
+    } catch { /* best-effort */ }
+    try {
+      const r = (await upstream.invoke("Schema.getDomains", {}, 3000)) || {};
+      for (const d of r.domains || []) {
+        if (d && typeof d.name === "string" && d.name) {
+          const x = { domain: d.name, description: "", experimental: false, deprecated: false };
+          if (typeof d.version === "string" && d.version) x.version = d.version;
+          domains.push(x);
+        }
+      }
+    } catch { /* best-effort */ }
+  }
+  return JSON.stringify({ version: { major, minor }, domains });
+}
+
+async function synthJsonNew(reqHost, url) {
+  const u = url || "about:blank";
+  try {
+    if (!upstream) throw new Error("upstream unavailable");
+    const params = { url: u };
+    if (NO_FOCUS) params.background = true;
+    const r = (await upstream.invoke("Target.createTarget", params, 15000)) || {};
+    if (typeof r.targetId !== "string" || !r.targetId) throw new Error("createTarget returned no targetId");
+    return {
+      status: 200,
+      statusMessage: "OK",
+      ctype: "application/json; charset=UTF-8",
+      body: JSON.stringify(synthTargetEntry({ targetId: r.targetId, type: "page", title: "", url: u }, reqHost)),
+    };
+  } catch (e) {
+    return {
+      status: 500,
+      statusMessage: "Internal Server Error",
+      ctype: "text/plain; charset=UTF-8",
+      body: `Failed to create target: ${e && e.message ? e.message : e}`,
+    };
+  }
+}
+
+async function synthActivate(tid) {
+  try {
+    if (!upstream) return false;
+    await upstream.invoke("Target.activateTarget", { targetId: tid }, 5000);
+    return true;
+  } catch { return false; }
+}
+
+async function synthClose(tid) {
+  try {
+    if (!upstream) return false;
+    const r = (await upstream.invoke("Target.closeTarget", { targetId: tid }, 10000)) || {};
+    return r.success === true;
+  } catch { return false; }
+}
+
+function synthRootHtml(reqHost) {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Inspectable pages</title></head>` +
+    `<body><h1>Inspectable pages</h1>` +
+    `<p><a href="http://${reqHost}/json/version">/json/version</a></p>` +
+    `<p><a href="http://${reqHost}/json/list">/json/list</a></p></body></html>`;
+}
+
+async function synthHttpResponse(req, reqPath, reqHost) {
+  const method = req.method;
+  const jsonType = "application/json; charset=UTF-8";
+  const textType = "text/plain; charset=UTF-8";
+  const mk = (status, statusMessage, ctype, body) => ({
+    status,
+    statusMessage,
+    headers: { "content-type": ctype, "cache-control": "no-cache" },
+    body: Buffer.from(body, "utf8"),
+  });
+  if ((method === "GET" || method === "HEAD") && reqPath === "/json/version") {
+    return mk(200, "OK", jsonType, await synthJsonVersion(reqHost));
+  }
+  if ((method === "GET" || method === "HEAD") && (reqPath === "/json" || reqPath === "/json/list")) {
+    return mk(200, "OK", jsonType, await synthJsonList(reqHost));
+  }
+  if ((method === "GET" || method === "HEAD") && reqPath === "/json/protocol") {
+    return mk(200, "OK", jsonType, await synthJsonProtocol());
+  }
+  if ((method === "PUT" || method === "GET") && reqPath === "/json/new") {
+    let url = "about:blank";
+    try {
+      const u = new URL(req.url, "http://localhost");
+      const v = u.searchParams.get("url");
+      if (v !== null) url = v;
+    } catch { /* keep about:blank */ }
+    const out = await synthJsonNew(reqHost, url);
+    return mk(out.status, out.statusMessage, out.ctype, out.body);
+  }
+  if (method === "GET" && reqPath.startsWith("/json/activate/") && reqPath.length > "/json/activate/".length) {
+    let tid;
+    try { tid = decodeURIComponent(reqPath.slice("/json/activate/".length)); } catch { tid = reqPath.slice("/json/activate/".length); }
+    return (await synthActivate(tid))
+      ? mk(200, "OK", textType, "Target activated")
+      : mk(404, "Not Found", textType, `No such target id: ${tid}`);
+  }
+  if (method === "GET" && reqPath.startsWith("/json/close/") && reqPath.length > "/json/close/".length) {
+    let tid;
+    try { tid = decodeURIComponent(reqPath.slice("/json/close/".length)); } catch { tid = reqPath.slice("/json/close/".length); }
+    return (await synthClose(tid))
+      ? mk(200, "OK", textType, "Target is closing")
+      : mk(404, "Not Found", textType, `No such target id: ${tid}`);
+  }
+  if ((method === "GET" || method === "HEAD") && reqPath === "/") {
+    return mk(200, "OK", "text/html; charset=UTF-8", synthRootHtml(reqHost));
+  }
+  return null;
 }
 
 function proxyHttp(req, res) {
@@ -1113,11 +1266,16 @@ function proxyHttp(req, res) {
         let status = upRes.statusCode || 502;
         let statusMessage = upRes.statusMessage;
         let respHeaders = upRes.headers;
-        if (status === 404 && reqPath === "/json/version" && (req.method === "GET" || req.method === "HEAD")) {
-          body = Buffer.from(await synthJsonVersion(reqHost), "utf8");
-          status = 200;
-          statusMessage = "OK";
-          respHeaders = { "content-type": "application/json; charset=UTF-8", "cache-control": "no-cache" };
+        let syn = null;
+        if (status === 404) syn = await synthHttpResponse(req, reqPath, reqHost);
+        if (syn) {
+          status = syn.status;
+          statusMessage = syn.statusMessage;
+          respHeaders = syn.headers;
+          body = syn.body;
+          if (req.method === "GET" && reqPath === "/" && status === 200) {
+            body = injectRootAuthBanner(body, {});
+          }
         } else {
           for (const oldHost of [`127.0.0.1:${BROWSER_PORT}`, `localhost:${BROWSER_PORT}`, `[::1]:${BROWSER_PORT}`]) {
             body = replaceBufAll(body, oldHost, reqHost);
@@ -1140,7 +1298,8 @@ function proxyHttp(req, res) {
           else res.writeHead(status, outHeaders);
           res.end(req.method === "HEAD" ? undefined : body);
         } catch { /* ignore */ }
-        auditHttp(req, status);
+        if (syn) auditHttp(req, status, "synthesized");
+        else auditHttp(req, status);
       });
     });
     up.on("timeout", () => up.destroy(new Error("upstream timeout")));

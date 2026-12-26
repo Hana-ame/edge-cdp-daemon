@@ -226,7 +226,7 @@ def test_open_mode_default(name, base_cmd, port_file):
 
 
 def test_synthesized_json_version(name, base_cmd, tmpdir):
-    """Browser HTTP returns 404 (Edge remote-debugging channel): daemon synthesizes /json/version."""
+    """Browser HTTP returns 404 (Edge remote-debugging channel): daemon synthesizes the full HTTP API."""
     mock_port = free_port()
     mock_proc = start_mock(mock_port, extra_env={"MOCK_HTTP_404": "1"})
     port_file = tmpdir / f"DevToolsActivePort_404_{name}"
@@ -242,6 +242,14 @@ def test_synthesized_json_version(name, base_cmd, tmpdir):
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
+    host = f"192.168.1.50:{listen_port}"
+
+    def raw(method, path, req_host=host, extra=""):
+        return ws_smoke.raw_http(listen_port, (
+            f"{method} {path} HTTP/1.1\r\nHost: {req_host}\r\n{extra}"
+            "Connection: close\r\n\r\n"
+        ).encode())
+
     try:
         wait_http_ready(listen_port, token=None, timeout=15.0)
         ws_smoke.AUTH_TOKEN = ""
@@ -251,27 +259,71 @@ def test_synthesized_json_version(name, base_cmd, tmpdir):
         assert st_up == 404, st_up
 
         # daemon 本地合成 /json/version，且按请求 Host 改写 webSocketDebuggerUrl
-        code, _, b = ws_smoke.raw_http(listen_port, (
-            f"GET /json/version HTTP/1.1\r\nHost: 192.168.1.50:{listen_port}\r\n"
-            "Connection: close\r\n\r\n"
-        ).encode())
+        code, _, b = raw("GET", "/json/version")
         assert code == 200, (code, b)
         data = json.loads(b.decode("utf-8"))
         assert data.get("webSocketDebuggerUrl") == (
-            f"ws://192.168.1.50:{listen_port}/devtools/browser/mock-uuid"), data
+            f"ws://{host}/devtools/browser/mock-uuid"), data
         assert data.get("Browser") == "MockEdge/1.0", data
         assert data.get("Protocol-Version") == "1.3", data
 
         # HEAD 同样 200 且无 body
-        st_h, h_h, b_h = ws_smoke.raw_http(listen_port, (
-            f"HEAD /json/version HTTP/1.1\r\nHost: 127.0.0.1:{listen_port}\r\n"
-            "Connection: close\r\n\r\n"
-        ).encode())
+        st_h, h_h, b_h = raw("HEAD", "/json/version", req_host=f"127.0.0.1:{listen_port}")
         assert st_h == 200 and b_h == b"", (st_h, b_h)
         assert int(h_h.get("content-length", "0")) > 0, h_h
 
-        # 其它 HTTP 路径仍按上游 404 透传
-        st_o, _, _ = ws_smoke.http_req(listen_port, "/json/list")
+        # /json/list 和 /json：从 Target.getTargets 合成，page 级 WS URL 指向 daemon
+        for path in ("/json/list", "/json"):
+            st_l, _, b_l = raw("GET", path)
+            assert st_l == 200, (path, st_l, b_l)
+            arr = json.loads(b_l.decode("utf-8"))
+            assert len(arr) == 1 and arr[0]["id"] == "T1", (path, arr)
+            assert arr[0]["type"] == "page" and arr[0]["title"] == "Mock Page", arr[0]
+            assert arr[0]["url"] == "https://mock.local/", arr[0]
+            assert arr[0]["webSocketDebuggerUrl"] == f"ws://{host}/devtools/page/T1", arr[0]
+            assert f"ws={host}/devtools/page/T1" in arr[0]["devtoolsFrontendUrl"], arr[0]
+
+        # PUT /json/new?url=...：调用 Target.createTarget
+        st_n, _, b_n = raw("PUT", "/json/new?url=https%3A%2F%2Fexample.com%2Fa%20b")
+        assert st_n == 200, (st_n, b_n)
+        new_t = json.loads(b_n.decode("utf-8"))
+        new_id = new_t["id"]
+        assert new_id and new_id != "T1", new_t
+        assert new_t["type"] == "page" and new_t["url"] == "https://example.com/a b", new_t
+        assert new_t["webSocketDebuggerUrl"] == f"ws://{host}/devtools/page/{new_id}", new_t
+
+        # /json/activate/<id>：调用 Target.activateTarget；不存在返回 404
+        st_a, _, b_a = raw("GET", "/json/activate/T1")
+        assert st_a == 200 and b_a.strip() == b"Target activated", (st_a, b_a)
+        st_a2, _, _ = raw("GET", "/json/activate/NOPE")
+        assert st_a2 == 404, st_a2
+
+        # /json/close/<id>：调用 Target.closeTarget，列表随之更新
+        st_c, _, b_c = raw("GET", f"/json/close/{new_id}")
+        assert st_c == 200 and b_c.strip() == b"Target is closing", (st_c, b_c)
+        st_c2, _, _ = raw("GET", "/json/close/NOPE")
+        assert st_c2 == 404, st_c2
+        st_l2, _, b_l2 = raw("GET", "/json/list")
+        ids = [x["id"] for x in json.loads(b_l2.decode("utf-8"))]
+        assert ids == ["T1"], ids
+        st_l3, _, _ = raw("HEAD", f"/json/list", req_host=f"127.0.0.1:{listen_port}")
+        assert st_l3 == 200, st_l3
+
+        # /json/protocol：返回 protocol 形状的 JSON
+        st_p, _, b_p = raw("GET", "/json/protocol")
+        assert st_p == 200, (st_p, b_p)
+        proto = json.loads(b_p.decode("utf-8"))
+        assert proto.get("version", {}).get("major") == "1", proto
+        assert isinstance(proto.get("domains"), list), proto
+
+        # GET /：合成一个可读的 HTML 首页
+        st_r, _, b_r = raw("GET", "/")
+        assert st_r == 200, (st_r, b_r)
+        low = b_r.lower()
+        assert b"<html" in low and b"/json/list" in low and b"auth:" in low, b_r[:200]
+
+        # 未知路径仍按上游 404 透传
+        st_o, _, _ = ws_smoke.http_req(listen_port, "/definitely-unknown")
         assert st_o == 404, st_o
     finally:
         terminate_proc(proc)
