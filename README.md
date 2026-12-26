@@ -99,16 +99,17 @@ const browser = await chromium.connectOverCDP("http://127.0.0.1:9411", { headers
 
 ### HTTP：透明代理到浏览器调试端口
 
-任何 HTTP 方法/路径都原样转发给浏览器，状态码、响应体格式与浏览器一致；只做两件事：
+任何 HTTP 方法/路径都原样转发给浏览器，状态码、响应体格式与浏览器一致；只做三件事：
 1. 把响应里的浏览器地址（`127.0.0.1:<浏览器端口>` / `localhost:<浏览器端口>` / `[::1]:<浏览器端口>`）改写为客户端请求守护进程时使用的 `Host`，使返回的 `webSocketDebuggerUrl` / `devtoolsFrontendUrl` 指向守护进程（包括局域网 IP 访问场景）。
 2. 对 `GET /` 注入一行当前鉴权开关状态提示（`Auth: ON` / `Auth: OFF`）以及 `--token` / `CDP_DAEMON_TOKEN` / `Authorization: Bearer <key>` 提示，并附加响应头 `X-CDP-Daemon-Auth: on|off`。
+3. **`/json/version` 404 兜底**：Edge 的 edge://inspect「允许远程调试」通道只接受 DevTools WebSocket，对任何 HTTP 请求（包括 `/json/version`）都返回 `404`。当上游对 `GET`/`HEAD /json/version` 返回 `404` 时，守护进程本地合成一份 `200 application/json`：`webSocketDebuggerUrl` 指向本守护进程（`ws://<请求 Host>/devtools/browser/<uuid>`），`Browser` / `Protocol-Version` / `User-Agent` / `V8-Version` / `WebKit-Version` 取自上游 `Browser.getVersion`（失败则省略，仍返回 `webSocketDebuggerUrl`）。这样 `chromium.connectOverCDP("http://<host>:<port>")` 等先取 `/json/version` 的客户端可以直接连；上游正常提供 HTTP 时（常规 `--remote-debugging-port`）仍原样透传。
 
 浏览器提供的标准接口例如：
 
 | 路径 | 说明 |
 | --- | --- |
 | `GET /` | 浏览器调试端口首页（附加鉴权状态提示与 `X-CDP-Daemon-Auth` 响应头） |
-| `GET /json/version` | 浏览器版本信息 + `webSocketDebuggerUrl`（已改写指向 daemon） |
+| `GET /json/version` | 浏览器版本信息 + `webSocketDebuggerUrl`（已改写指向 daemon；上游 404 时本地合成） |
 | `GET /json/list`、`GET /json` | target 列表 + 每个 target 的 `webSocketDebuggerUrl`（已改写） |
 | `GET /json/protocol` | CDP 协议定义 |
 | `PUT /json/new?url=...` | 新建标签页 |
@@ -119,7 +120,7 @@ HTTP 代理保护：
 - 支持 `Transfer-Encoding: chunked` 请求体转发；
 - 请求体与响应体上限均为 **64 MB**（超限返回 `413`）；
 - 重复或非法的 `Content-Length` 返回 `400`；
-- 浏览器不支持的路径原样返回 `404`。
+- 浏览器不支持的路径原样返回 `404`（唯一例外：上游对 `GET`/`HEAD /json/version` 返回 `404` 时由守护进程本地合成 `200`，见上）。
 
 ### WebSocket：标准 CDP 端点
 

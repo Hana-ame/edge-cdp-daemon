@@ -66,12 +66,29 @@ def terminate_proc(proc):
             pass
 
 
-def start_mock(mock_port):
+def start_mock(mock_port, extra_env=None):
+    env = dict(os.environ)
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.Popen(
         [sys.executable, str(ROOT / "tests" / "mock_cdp.py"), str(mock_port)],
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
+    if extra_env and extra_env.get("MOCK_HTTP_404") == "1":
+        # This mock answers 404 to HTTP by design, so "ready" means the mock is up, not 200.
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                st, _, _ = ws_smoke.http_req(mock_port, "/json/version", timeout=1)
+                if st == 404:
+                    return proc
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.1)
+        terminate_proc(proc)
+        raise RuntimeError(f"mock port {mock_port} did not become ready within 10s")
     wait_http_ready(mock_port, token=None, timeout=10.0)
     return proc
 
@@ -208,6 +225,59 @@ def test_open_mode_default(name, base_cmd, port_file):
         assert f"http://0.0.0.0:{listen_port}" in out_txt, f"[{name}] expected 0.0.0.0 in startup log: {out_txt}"
 
 
+def test_synthesized_json_version(name, base_cmd, tmpdir):
+    """Browser HTTP returns 404 (Edge remote-debugging channel): daemon synthesizes /json/version."""
+    mock_port = free_port()
+    mock_proc = start_mock(mock_port, extra_env={"MOCK_HTTP_404": "1"})
+    port_file = tmpdir / f"DevToolsActivePort_404_{name}"
+    port_file.write_text(f"{mock_port}\n/devtools/browser/mock-uuid\n", encoding="utf-8")
+    listen_port = free_port()
+    env = dict(os.environ)
+    env["CDP_DEVTOOLS_PORT_FILE"] = str(port_file)
+    env.pop("CDP_DAEMON_TOKEN", None)
+    env["CDP_CONNECT_TIMEOUT"] = "10"
+    proc = subprocess.Popen(
+        base_cmd + ["--port", str(listen_port)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        wait_http_ready(listen_port, token=None, timeout=15.0)
+        ws_smoke.AUTH_TOKEN = ""
+
+        # 上游浏览器 HTTP 确实是 404
+        st_up, _, _ = ws_smoke.http_req(mock_port, "/json/version")
+        assert st_up == 404, st_up
+
+        # daemon 本地合成 /json/version，且按请求 Host 改写 webSocketDebuggerUrl
+        code, _, b = ws_smoke.raw_http(listen_port, (
+            f"GET /json/version HTTP/1.1\r\nHost: 192.168.1.50:{listen_port}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode())
+        assert code == 200, (code, b)
+        data = json.loads(b.decode("utf-8"))
+        assert data.get("webSocketDebuggerUrl") == (
+            f"ws://192.168.1.50:{listen_port}/devtools/browser/mock-uuid"), data
+        assert data.get("Browser") == "MockEdge/1.0", data
+        assert data.get("Protocol-Version") == "1.3", data
+
+        # HEAD 同样 200 且无 body
+        st_h, h_h, b_h = ws_smoke.raw_http(listen_port, (
+            f"HEAD /json/version HTTP/1.1\r\nHost: 127.0.0.1:{listen_port}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode())
+        assert st_h == 200 and b_h == b"", (st_h, b_h)
+        assert int(h_h.get("content-length", "0")) > 0, h_h
+
+        # 其它 HTTP 路径仍按上游 404 透传
+        st_o, _, _ = ws_smoke.http_req(listen_port, "/json/list")
+        assert st_o == 404, st_o
+    finally:
+        terminate_proc(proc)
+        terminate_proc(mock_proc)
+
+
 def test_no_focus_and_audit_and_stress(name, base_cmd, port_file, tmpdir):
     """验证 --no-focus（WS + HTTP）、--log 审计 JSONL 脱敏与毫秒时间戳、并发断开压测。"""
     listen_port = free_port()
@@ -332,6 +402,9 @@ def run_suite_for(name, base_cmd, tmpdir):
     try:
         # 2. 默认开放模式（不设 token）+ GET / 鉴权状态与传参提示
         test_open_mode_default(name, base_cmd, port_file)
+
+        # 2b. 上游 HTTP 全 404（Edge 远程调试通道）时 /json/version 本地合成
+        test_synthesized_json_version(name, base_cmd, tmpdir)
 
         # 3. --no-focus + --log 审计 + 并发压测（显式开启 token）
         test_no_focus_and_audit_and_stress(name, base_cmd, port_file, tmpdir)

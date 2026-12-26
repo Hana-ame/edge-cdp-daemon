@@ -8,6 +8,7 @@
 import base64
 import hashlib
 import json
+import os
 import re
 import socket
 import struct
@@ -119,6 +120,9 @@ def text_response(text, status=200, ctype="text/plain; charset=utf-8"):
 
 
 def handle_http(method, raw_path, headers, body):
+    if os.environ.get("MOCK_HTTP_404") == "1":
+        # Mimic Edge's edge://inspect remote-debugging channel: WebSocket only, HTTP always 404.
+        return text_response("HTTP endpoints are disabled on this remote debugging channel", 404)
     host = headers.get("host", "")
     # 模拟真实 Chrome 调试端口的 Host 校验：只接受 localhost / IP 字面量
     if host and not re.match(r"^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", host):

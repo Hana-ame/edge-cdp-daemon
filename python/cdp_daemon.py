@@ -907,6 +907,23 @@ def _inject_root_auth_banner(body_bytes, resp_headers):
     return (plain + "\n").encode("utf-8") + body_bytes
 
 
+def _synth_json_version(req_host):
+    """Build /json/version locally when the browser keeps HTTP closed (Edge remote-debugging)."""
+    body = {"webSocketDebuggerUrl": f"ws://{req_host}{BROWSER_WS_PATH}"}
+    try:
+        if upstream is not None:
+            r = upstream.invoke("Browser.getVersion", {}, timeout=5.0) or {}
+            for src, dst in (("product", "Browser"), ("protocolVersion", "Protocol-Version"),
+                             ("userAgent", "User-Agent"), ("jsVersion", "V8-Version"),
+                             ("revision", "WebKit-Version")):
+                val = r.get(src)
+                if isinstance(val, str) and val:
+                    body[dst] = val
+    except Exception:  # noqa: BLE001
+        pass  # metadata is best-effort; webSocketDebuggerUrl alone is enough for CDP clients
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 class QuietHTTPServer(ThreadingHTTPServer):
     """短连接客户端提前断开（RST/管道关闭）属正常现象，吞掉这类 traceback 噪音。"""
 
@@ -1085,11 +1102,22 @@ class Handler(BaseHTTPRequestHandler):
 
         fallback_host = f"127.0.0.1:{LISTEN_PORT}"
         req_host = (self.headers.get("Host") or fallback_host).strip()
-        rewritten = data
-        for old in (f"127.0.0.1:{BROWSER_PORT}", f"localhost:{BROWSER_PORT}", f"[::1]:{BROWSER_PORT}"):
-            old_b = old.encode()
-            if old_b in rewritten:
-                rewritten = rewritten.replace(old_b, req_host.encode("utf-8"))
+
+        # Edge 的 edge://inspect「允许远程调试」通道只接受 DevTools WebSocket，所有 HTTP
+        # 接口（含 /json/version）一律 404。这里仅在该路径上游 404 时本地合成版本信息，
+        # 让 browserURL / connectOverCDP 客户端能拿到指向本 daemon 的 webSocketDebuggerUrl；
+        # 若上游本身提供 HTTP（常规 --remote-debugging-port），仍原样透传。
+        if status == 404 and req_path == "/json/version" and self.command in ("GET", "HEAD"):
+            rewritten = _synth_json_version(req_host)
+            status, reason = 200, "OK"
+            resp_headers = [("Content-Type", "application/json; charset=UTF-8"),
+                            ("Cache-Control", "no-cache")]
+        else:
+            rewritten = data
+            for old in (f"127.0.0.1:{BROWSER_PORT}", f"localhost:{BROWSER_PORT}", f"[::1]:{BROWSER_PORT}"):
+                old_b = old.encode()
+                if old_b in rewritten:
+                    rewritten = rewritten.replace(old_b, req_host.encode("utf-8"))
         if self.command == "GET" and req_path == "/":
             rewritten = _inject_root_auth_banner(rewritten, resp_headers)
         try:

@@ -2352,7 +2352,29 @@ static std::string inject_root_auth_banner(const std::string& body, const std::v
     return plain + "\n" + body;
 }
 
-static bool proxy_http(sock_t client, const HttpRequest& req, const std::string& remote) {
+static std::string synth_json_version(const std::string& req_host, Upstream* upstream) {
+    Json v = Json::obj();
+    v.set("webSocketDebuggerUrl", Json::str("ws://" + req_host + BROWSER_WS_PATH));
+    if (upstream) {
+        try {
+            Json r = upstream->invoke("Browser.getVersion", Json::obj(), 5000);
+            static const char* const fields[][2] = {
+                {"product", "Browser"}, {"protocolVersion", "Protocol-Version"},
+                {"userAgent", "User-Agent"}, {"jsVersion", "V8-Version"},
+                {"revision", "WebKit-Version"},
+            };
+            for (const auto& f : fields) {
+                const Json* val = r.get(f[0]);
+                if (val && val->type == Json::STR && !val->s.empty()) v.set(f[1], Json::str(val->s));
+            }
+        } catch (...) {
+            // Upstream metadata is best-effort; webSocketDebuggerUrl alone is enough for CDP clients.
+        }
+    }
+    return v.dump();
+}
+
+static bool proxy_http(sock_t client, const HttpRequest& req, const std::string& remote, Upstream* upstream) {
     std::string req_path = strip_query(req.target);
     if (NO_FOCUS && req_path.rfind("/json/activate/", 0) == 0) {
         Json bf = Json::obj();
@@ -2408,6 +2430,27 @@ static bool proxy_http(sock_t client, const HttpRequest& req, const std::string&
     std::string fallback_host = "127.0.0.1:" + std::to_string(LISTEN_PORT);
     std::string req_host = trim(get_header(req.headers, "host"));
     if (req_host.empty()) req_host = fallback_host;
+
+    // Edge's "Allow remote debugging" channel (edge://inspect) accepts only the
+    // DevTools WebSocket and returns 404 for every HTTP endpoint, including
+    // /json/version. Answer that one locally so browserURL / connectOverCDP
+    // clients can still discover webSocketDebuggerUrl; if upstream does serve
+    // HTTP (normal --remote-debugging-port), its response is passed through.
+    if (resp.status == 404 && req_path == "/json/version" &&
+        (req.method == "GET" || req.method == "HEAD")) {
+        std::string sbody = synth_json_version(req_host, upstream);
+        bool ka = client_wants_keepalive(req);
+        std::string out = "HTTP/1.1 200 OK\r\n"
+                          "Content-Type: application/json; charset=UTF-8\r\n"
+                          "Cache-Control: no-cache\r\n"
+                          "Content-Length: " + std::to_string(sbody.size()) + "\r\n";
+        out += ka ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
+        if (req.method != "HEAD") out += sbody;
+        bool sent = socket_write_all(client, out);
+        audit_http_req(remote, req.method, req.target, 200, "synthesized");
+        return ka && sent;
+    }
+
     std::string body = resp.body;
     std::string bp = std::to_string(BROWSER_PORT);
     replace_all(body, "127.0.0.1:" + bp, req_host);
@@ -2593,7 +2636,7 @@ static void handle_connection(sock_t client, const std::string& remote, Upstream
                 handle_ws(client, req, buf, upstream, remote);
                 break;
             }
-            bool keep = proxy_http(client, req, remote);
+            bool keep = proxy_http(client, req, remote, upstream);
             if (!keep) break;
         }
     } catch (...) {

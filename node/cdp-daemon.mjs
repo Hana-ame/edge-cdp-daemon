@@ -989,6 +989,25 @@ function replaceBufAll(buf, fromStr, toStr) {
   return Buffer.from(buf.toString("latin1").split(fromStr).join(toStr), "latin1");
 }
 
+// Edge's edge://inspect "Allow remote debugging" channel only serves the DevTools
+// WebSocket and answers 404 to every HTTP endpoint. Build /json/version locally when
+// upstream returns 404, so browserURL / connectOverCDP clients can still discover
+// webSocketDebuggerUrl pointing at this daemon. Upstream responses are still
+// passed through untouched when the browser does serve HTTP.
+async function synthJsonVersion(reqHost) {
+  const body = { webSocketDebuggerUrl: `ws://${reqHost}${BROWSER_WS_PATH}` };
+  try {
+    if (upstream) {
+      const r = (await upstream.invoke("Browser.getVersion", {}, 5000)) || {};
+      for (const [src, dst] of [["product", "Browser"], ["protocolVersion", "Protocol-Version"],
+        ["userAgent", "User-Agent"], ["jsVersion", "V8-Version"], ["revision", "WebKit-Version"]]) {
+        if (typeof r[src] === "string" && r[src]) body[dst] = r[src];
+      }
+    }
+  } catch { /* metadata is best-effort; webSocketDebuggerUrl alone is enough for CDP clients */ }
+  return JSON.stringify(body);
+}
+
 function proxyHttp(req, res) {
   const reqPath = stripQuery(req.url);
   if (NO_FOCUS && reqPath.startsWith("/json/activate/")) {
@@ -1086,19 +1105,29 @@ function proxyHttp(req, res) {
       });
       upRes.on("error", failUpstream);
       upRes.on("aborted", () => failUpstream(new Error("upstream response aborted")));
-      upRes.on("end", () => {
+      upRes.on("end", async () => {
         if (settled) return;
         settled = true;
         let body = Buffer.concat(chunks);
         const reqHost = (req.headers.host || `127.0.0.1:${LISTEN_PORT}`).trim();
-        for (const oldHost of [`127.0.0.1:${BROWSER_PORT}`, `localhost:${BROWSER_PORT}`, `[::1]:${BROWSER_PORT}`]) {
-          body = replaceBufAll(body, oldHost, reqHost);
-        }
-        if (req.method === "GET" && reqPath === "/") {
-          body = injectRootAuthBanner(body, upRes.headers);
+        let status = upRes.statusCode || 502;
+        let statusMessage = upRes.statusMessage;
+        let respHeaders = upRes.headers;
+        if (status === 404 && reqPath === "/json/version" && (req.method === "GET" || req.method === "HEAD")) {
+          body = Buffer.from(await synthJsonVersion(reqHost), "utf8");
+          status = 200;
+          statusMessage = "OK";
+          respHeaders = { "content-type": "application/json; charset=UTF-8", "cache-control": "no-cache" };
+        } else {
+          for (const oldHost of [`127.0.0.1:${BROWSER_PORT}`, `localhost:${BROWSER_PORT}`, `[::1]:${BROWSER_PORT}`]) {
+            body = replaceBufAll(body, oldHost, reqHost);
+          }
+          if (req.method === "GET" && reqPath === "/") {
+            body = injectRootAuthBanner(body, upRes.headers);
+          }
         }
         const outHeaders = {};
-        for (const [k, v] of Object.entries(upRes.headers)) {
+        for (const [k, v] of Object.entries(respHeaders)) {
           if (["transfer-encoding", "content-length", "connection", "keep-alive", "x-cdp-daemon-auth"].includes(k)) continue;
           outHeaders[k] = v;
         }
@@ -1106,9 +1135,8 @@ function proxyHttp(req, res) {
           outHeaders["x-cdp-daemon-auth"] = AUTH_TOKEN ? "on" : "off";
         }
         outHeaders["content-length"] = String(body.length);
-        const status = upRes.statusCode || 502;
         try {
-          if (upRes.statusMessage) res.writeHead(status, upRes.statusMessage, outHeaders);
+          if (statusMessage) res.writeHead(status, statusMessage, outHeaders);
           else res.writeHead(status, outHeaders);
           res.end(req.method === "HEAD" ? undefined : body);
         } catch { /* ignore */ }
