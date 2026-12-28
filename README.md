@@ -102,17 +102,18 @@ const browser = await chromium.connectOverCDP("http://127.0.0.1:9411", { headers
 任何 HTTP 方法/路径都原样转发给浏览器，状态码、响应体格式与浏览器一致；只做三件事：
 1. 把响应里的浏览器地址（`127.0.0.1:<浏览器端口>` / `localhost:<浏览器端口>` / `[::1]:<浏览器端口>`）改写为客户端请求守护进程时使用的 `Host`，使返回的 `webSocketDebuggerUrl` / `devtoolsFrontendUrl` 指向守护进程（包括局域网 IP 访问场景）。
 2. 对 `GET /` 注入一行当前鉴权开关状态提示（`Auth: ON` / `Auth: OFF`）以及 `--token` / `CDP_DAEMON_TOKEN` / `Authorization: Bearer <key>` 提示，并附加响应头 `X-CDP-Daemon-Auth: on|off`。
-3. **Edge 调试通道 HTTP 404 兜底**：Edge 的 edge://inspect「允许远程调试」通道只接受 DevTools WebSocket，对任何 HTTP 请求（包括 `/json/version`、`/json/list`、`/json/new` 等）都返回 `404`。当上游对这些标准调试 HTTP 路径返回 `404` 时，守护进程改用浏览器级 CDP 在本地合成标准 HTTP 路由的响应：`/json/version` 由 `Browser.getVersion` 合成；`/json/list`、`/json` 由 `Target.getTargets` 合成（过滤 `tab`/`browser`，每个 target 的 `webSocketDebuggerUrl` 指向本守护进程 `/devtools/page/<id>`）；`/json/new` 调 `Target.createTarget`；`/json/activate/<id>` 调 `Target.activateTarget`；`/json/close/<id>` 调 `Target.closeTarget`；`/json/protocol` 只返回 `version` + `Schema.getDomains` 的 domains 骨架（**不是完整协议定义**）；`/` 返回 HTML 首页。所有地址都按客户端请求的 `Host` 改写。这样 `chromium.connectOverCDP("http://<host>:<port>")`、Puppeteer 等标准 CDP 客户端可以直接连接；上游正常提供 HTTP 时（常规 `--remote-debugging-port`）仍原样透传。浏览器兼容范围与限制见 [docs/compatibility.md](docs/compatibility.md)。
+3. **Edge 调试通道 HTTP 404 兜底**：Edge 的 edge://inspect「允许远程调试」通道只接受 DevTools WebSocket，对任何 HTTP 请求（包括 `/json/version`、`/json/list`、`/json/new` 等）都返回 `404`。当上游对这些标准调试 HTTP 路径返回 `404` 时，守护进程改用浏览器级 CDP 在本地合成标准 HTTP 路由的响应：`/json/version` 由 `Browser.getVersion` 合成（含 `File-Path-Style`）；`/json/list`、`/json` 由 `Target.getTargets` 合成（过滤 `tab`/`browser`，带 `?for_tab` 时保留 `tab`；target 条目带上游的 `faviconUrl` / `parentId`），每个 target 的 `webSocketDebuggerUrl` 指向本守护进程 `/devtools/page/<id>`；`/json/new` 只接受 `PUT`（`GET` 返回 `405`），同时兼容 Chromium 原生的 `/json/new?<url>` 与 `?url=<url>` 两种写法、支持 `for_tab`（向 `Target.createTarget` 传 `forTab:true`）并调 `Target.createTarget`；`/json/activate/<id>` 调 `Target.activateTarget`；`/json/close/<id>` 调 `Target.closeTarget`；`/json/protocol` 返回内嵌的完整 CDP protocol JSON（`devtools-protocol` 的 browser_protocol + js_protocol，见 `cpp/protocol_json.h`）；`/` 返回 HTML 首页；`/devtools/*`（如 `/devtools/inspector.html?ws=...`）302 到浏览器内置的 `devtools://devtools/bundled/*` 对应路径（保留查询串）。所有地址都按客户端请求的 `Host` 改写。这样 `chromium.connectOverCDP("http://<host>:<port>")`、Puppeteer 等标准 CDP 客户端可以直接连接；上游正常提供 HTTP 时（常规 `--remote-debugging-port`）仍原样透传。浏览器兼容范围与限制见 [docs/compatibility.md](docs/compatibility.md)。
 
 浏览器提供的标准接口例如：
 
 | 路径 | 说明 |
 | --- | --- |
 | `GET /` | 浏览器调试端口首页（附加鉴权状态提示与 `X-CDP-Daemon-Auth` 响应头；上游 404 时本地合成 HTML 首页） |
-| `GET /json/version` | 浏览器版本信息 + `webSocketDebuggerUrl`（已改写指向 daemon；上游 404 时由 `Browser.getVersion` 本地合成） |
-| `GET /json/list`、`GET /json` | target 列表 + 每个 target 的 `webSocketDebuggerUrl`（已改写；上游 404 时由 `Target.getTargets` 本地合成） |
-| `GET /json/protocol` | CDP 协议定义（上游 404 时只合成含 `version` 与 `Schema.getDomains` domains 的**骨架**，无 commands/events/types） |
-| `PUT /json/new?url=...`（兼容 `GET`） | 新建标签页（上游 404 时由 `Target.createTarget` 合成；`--no-focus` 注入 `background:true`） |
+| `GET /json/version` | 浏览器版本信息 + `webSocketDebuggerUrl`（已改写指向 daemon；上游 404 时由 `Browser.getVersion` 本地合成，附 `File-Path-Style`） |
+| `GET /json/list`、`GET /json` | target 列表 + 每个 target 的 `webSocketDebuggerUrl`（已改写；上游 404 时由 `Target.getTargets` 本地合成，支持 `?for_tab`，带 `faviconUrl`/`parentId`） |
+| `GET /json/protocol` | CDP 协议定义（上游 404 时返回内嵌的完整 protocol JSON） |
+| `PUT /json/new?url=...`（也兼容 Chromium 原生 `/json/new?<url>`；只接受 PUT，GET 返回 405） | 新建标签页（上游 404 时由 `Target.createTarget` 合成；支持 `for_tab` 传 `forTab:true`；`--no-focus` 注入 `background:true`） |
+| `GET /devtools/*` | 上游 404 时 302 到 `devtools://devtools/bundled/*`（如 `/devtools/inspector.html?ws=...`） |
 | `GET /json/activate/<id>` | 激活标签页（`--no-focus` 时本地屏蔽不转发；上游 404 时由 `Target.activateTarget` 合成） |
 | `GET /json/close/<id>` | 关闭标签页（上游 404 时由 `Target.closeTarget` 合成） |
 
@@ -134,7 +135,7 @@ ws://<host>:<port>/devtools/page/<targetId>     # 与浏览器 /json/list 返回
 - 客户端断开只清理它自己的连接和 session，**不关闭上游 WebSocket**；断开时自动 detach 其拥有的 session，并对其通过 `Target.createBrowserContext` 创建的 `BrowserContext` 发送 `Target.disposeBrowserContext`（即使响应仍在途，到达后也会补发清理）。
 - **防误操作**：`Browser.close`（无论是否带 `id`）不会转发到浏览器；带 `id` 时直接返回 `{"id": <原 id>, "result": {}}`（带 `sessionId` 则原样带回）。
 - **防打扰**：`--no-focus` 时，发往浏览器的 `Target.createTarget` 会被注入 `"background": true`；`Target.activateTarget` / `Page.bringToFront`（无论是否带 `id`）本地屏蔽不转发。
-- 非标准路径（`/`、未知 uuid、不存在的 target）返回 `404`。
+- 非标准路径（`/`、不存在的 target）返回 `404`；`/devtools/browser` 前缀（任意 uuid，Chromium 前缀匹配语义）都走浏览器级 WS。
 - WebSocket 单帧与单条重组消息上限均为 **128 MB**（超限以 `1009` 关闭）；未知 opcode 以 `1002` 关闭。
 - 上游握手严格校验 `Sec-WebSocket-Accept`（必选、区分大小写 Base64），且不带 `Origin` 头。
 

@@ -22,7 +22,9 @@ WS_PATH = "/devtools/browser/mock-uuid"
 STATE_LOCK = threading.Lock()
 STATE = {
     "targets": [{"targetId": "T1", "type": "page", "title": "Mock Page",
-                 "url": "https://mock.local/"}],
+                 "url": "https://mock.local/",
+                 "faviconUrl": "https://mock.local/favicon.ico",
+                 "parentId": "P0"}],
     "seq": 1,
     "session_seq": 0,
     "sessions": {},
@@ -104,10 +106,10 @@ def target_json(t):
     }
 
 
-def new_target(url):
+def new_target(url, ttype="page"):
     STATE["seq"] += 1
     tid = f"T{STATE['seq']}"
-    STATE["targets"].append({"targetId": tid, "type": "page", "title": "New Tab", "url": url})
+    STATE["targets"].append({"targetId": tid, "type": ttype, "title": "New Tab", "url": url})
     return next(t for t in STATE["targets"] if t["targetId"] == tid)
 
 
@@ -199,7 +201,7 @@ def handle(msg):
     if m == "Target.createTarget":
         with STATE_LOCK:
             STATE["last_create_target_params"] = dict(p)
-        t = new_target(p.get("url", "about:blank"))
+        t = new_target(p.get("url", "about:blank"), "tab" if p.get("forTab") else "page")
         return {"targetId": t["targetId"]}
     if m == "Target.createBrowserContext":
         delay_ms = p.get("delay_ms", 0)

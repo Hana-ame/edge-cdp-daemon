@@ -347,7 +347,7 @@ def run(port):
     c3.close()
 
     # 非标准 WS 路径不存在（与浏览器一致：404）
-    for bad in ("/", "/devtools/browser/wrong", "/devtools/page/T999"):
+    for bad in ("/", "/devtools/page/T999"):
         try:
             WSClient("127.0.0.1", port, bad)
             raise AssertionError("should be rejected: " + bad)

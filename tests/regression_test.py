@@ -316,6 +316,59 @@ def test_synthesized_json_version(name, base_cmd, tmpdir):
         assert proto.get("version", {}).get("major") == "1", proto
         assert isinstance(proto.get("domains"), list), proto
 
+        if name == "cpp":
+            # C++ 对齐 Chromium DevTools HTTP 接口的补齐项（python/node 参考实现未同步）
+            # 1) /json/version 带 File-Path-Style；target 条目带 faviconUrl / parentId
+            st_v2, _, b_v2 = raw("GET", "/json/version")
+            v2 = json.loads(b_v2.decode("utf-8"))
+            assert v2.get("File-Path-Style") in ("windows", "posix"), v2
+            st_l4, _, b_l4 = raw("GET", "/json/list")
+            first = json.loads(b_l4.decode("utf-8"))[0]
+            assert first.get("faviconUrl") == "https://mock.local/favicon.ico", first
+            assert first.get("parentId") == "P0", first
+
+            # 2) /json/new 只接受 PUT（GET 返回 405）
+            st_gnew, _, b_gnew = raw("GET", "/json/new?url=https://nope.local/")
+            assert st_gnew == 405, (st_gnew, b_gnew)
+
+            # 3) /json/new 原生 URL 形式 + for_tab；mock 按 forTab 创建 type=tab 的 target
+            st_rn, _, b_rn = raw("PUT", "/json/new?https://raw.example.com/a%20b&for_tab")
+            assert st_rn == 200, (st_rn, b_rn)
+            rt = json.loads(b_rn.decode("utf-8"))
+            assert rt["type"] == "tab" and rt["url"] == "https://raw.example.com/a b", rt
+            assert rt["id"] and rt["webSocketDebuggerUrl"] == f"ws://{host}/devtools/page/{rt['id']}", rt
+            st_ld, _, b_ld = raw("GET", "/json/list")
+            ids_d = [x["id"] for x in json.loads(b_ld.decode("utf-8"))]
+            assert rt["id"] not in ids_d, ids_d
+            st_lt, _, b_lt = raw("GET", "/json/list?for_tab")
+            tabs = [x for x in json.loads(b_lt.decode("utf-8")) if x["type"] == "tab"]
+            assert any(x["id"] == rt["id"] for x in tabs), tabs
+            st_lt2, _, b_lt2 = raw("GET", "/json?for_tab")
+            assert st_lt2 == 200 and any(
+                x["id"] == rt["id"] for x in json.loads(b_lt2.decode("utf-8"))), b_lt2
+
+            # 4) /json/protocol 返回完整内嵌协议（不是 Schema.getDomains 骨架）
+            domains = proto.get("domains", [])
+            assert len(domains) >= 50, len(domains)
+            runtime = next((d for d in domains if d.get("domain") == "Runtime"), None)
+            page_dom = next((d for d in domains if d.get("domain") == "Page"), None)
+            assert runtime and any(c.get("name") == "evaluate" for c in runtime.get("commands", [])), "Runtime.evaluate missing"
+            assert page_dom and any(c.get("name") == "navigate" for c in page_dom.get("commands", [])), "Page.navigate missing"
+
+            # 5) /devtools/* 404 兜底：302 指向浏览器内置 devtools:// 前端（保留路径与查询串）
+            st_dv, h_dv, b_dv = raw("GET", "/devtools/inspector.html?ws=127.0.0.1:1/devtools/page/T1")
+            assert st_dv == 302, (st_dv, b_dv)
+            assert h_dv.get("location") == (
+                "devtools://devtools/bundled/inspector.html?ws=127.0.0.1:1/devtools/page/T1"), h_dv
+            assert b_dv == b"", b_dv
+
+            # 6) /devtools/browser 任意 uuid 前缀都可作为浏览器级 WS（Chromium 前缀匹配）
+            wb = ws_smoke.WSClient("127.0.0.1", listen_port, "/devtools/browser/other-uuid")
+            wb.send_text({"id": 1, "method": "Browser.getVersion"})
+            rvb = ws_smoke.recv_until_id(wb, 1)
+            assert rvb.get("result", {}).get("product") == "MockEdge/1.0", rvb
+            wb.close()
+
         # GET /：合成一个可读的 HTML 首页
         st_r, _, b_r = raw("GET", "/")
         assert st_r == 200, (st_r, b_r)

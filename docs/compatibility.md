@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | Chrome，`--remote-debugging-port` | 正常提供（200） | HTTP 原样透传；WS 透传 | **兼容**（浏览器不提供的能力除外） |
 | Edge，`--remote-debugging-port` | 正常提供（200） | HTTP 原样透传；WS 透传 | **兼容**（浏览器不提供的能力除外） |
-| Edge，`edge://inspect` → Allow remote debugging | 所有 HTTP 请求均返回 `404`，仅暴露浏览器级 WS | HTTP 优先转发上游，404 时用浏览器级 CDP 在本地合成；browser WS 透传；page WS 由 `Target.attachToTarget` 建立 session | **部分兼容**：`connectOverCDP` / Puppeteer 等可用；`/json/protocol` 只是骨架，依赖完整协议定义的客户端不兼容 |
+| Edge，`edge://inspect` → Allow remote debugging | 所有 HTTP 请求均返回 `404`，仅暴露浏览器级 WS | HTTP 优先转发上游，404 时用浏览器级 CDP 在本地合成；browser WS 透传；page WS 由 `Target.attachToTarget` 建立 session | **兼容**：`connectOverCDP` / Puppeteer 等可用；C++ 版 `/json/protocol` 返回内嵌完整协议 JSON；`/devtools/*` 302 到浏览器内置 `devtools://` 前端 |
 | Firefox 141+ | 无 CDP（已移除） | — | **不兼容**：Firefox 使用 WebDriver BiDi |
 | Firefox 129–140 ESR 的实验性 CDP | 需手动开启实验偏好，能力不完整 | — | **不作为兼容目标** |
 
@@ -35,37 +35,28 @@
 | 请求 | 本地兜底实现 |
 | --- | --- |
 | `GET /`、`HEAD /` | 合成 HTML 首页（含鉴权状态提示） |
-| `GET /json/version`、`HEAD /json/version` | 调用 `Browser.getVersion`，映射 `Browser` / `Protocol-Version` / `User-Agent` / `V8-Version` / `WebKit-Version` 与 `webSocketDebuggerUrl` |
-| `GET /json/list`、`GET /json` | 调用 `Target.getTargets`，过滤 `tab` / `browser`，为每个 target 生成 `devtoolsFrontendUrl` 与 `ws://<Host>/devtools/page/<id>` |
-| `GET /json/protocol`、`HEAD /json/protocol` | 返回 `version` + `Schema.getDomains` 的 domains 骨架（**非完整协议定义**，见下节） |
-| `PUT /json/new?url=...`（兼容 `GET`） | 调用 `Target.createTarget`（`--no-focus` 时注入 `background:true`） |
+| `GET /json/version`、`HEAD /json/version` | 调用 `Browser.getVersion`，映射 `Browser` / `Protocol-Version` / `User-Agent` / `V8-Version` / `WebKit-Version` 与 `webSocketDebuggerUrl`，并按平台补 `File-Path-Style`（`windows` / `posix`） |
+| `GET /json/list`、`GET /json` | 调用 `Target.getTargets`，默认过滤 `tab` / `browser`，带 `?for_tab` 时保留 `tab`；为每个 target 生成 `devtoolsFrontendUrl` 与 `ws://<Host>/devtools/page/<id>`，并带上游的 `faviconUrl` / `parentId`（有则带） |
+| `GET /json/protocol`、`HEAD /json/protocol` | 返回内嵌的完整 CDP protocol JSON（`cpp/protocol_json.h`，`devtools-protocol` master 的 browser_protocol + js_protocol，含 commands/events/types，见下节） |
+| `PUT /json/new?<url>`、`PUT /json/new?url=<url>`（只接受 `PUT`，其他方法返回 `405`；支持 `for_tab`） | 调 `Target.createTarget`（`for_tab` 时传 `forTab:true`，`--no-focus` 时注入 `background:true`） |
 | `GET /json/activate/<id>` | 调用 `Target.activateTarget`（`--no-focus` 下本地屏蔽，不转发） |
 | `GET /json/close/<id>` | 调用 `Target.closeTarget`，失败返回 `404` |
+| `GET /devtools/<path>?<query>` | 302 到 `devtools://devtools/bundled/<path>?<query>`（如 `/devtools/inspector.html?ws=...`）；上游能提供前端资源的常规模式仍透传 |
 
 WebSocket 侧：
 
-- `/devtools/browser/<uuid>`：与上游浏览器级 WS 透传；
+- `/devtools/browser/<uuid>`（任意 `/devtools/browser` 前缀，与 Chromium 的前缀匹配一致）：与上游浏览器级 WS 透传；
 - `/devtools/page/<targetId>`：上游没有这个现成端点，由守护进程调用 `Target.attachToTarget {flatten:true}` 建立 page session，消息仍是标准 CDP JSON-RPC；
 - CDP 命令和事件本身不重新实现，能力取决于浏览器上游。
 
-## `/json/protocol` 已知限制
+## `/json/protocol` 实现说明
 
-在 `edge://inspect` 404 兜底模式下，`/json/protocol` 目前只返回：
+在 `edge://inspect` 404 兜底模式下，C++ 版的 `/json/protocol` 直接返回 **内嵌的完整 CDP protocol JSON**：
 
-```json
-{
-  "version": { "major": "1", "minor": "3" },
-  "domains": [
-    { "domain": "Page", "version": "1.3", "description": "", "experimental": false, "deprecated": false }
-  ]
-}
-```
-
-`domains` 的每一项只来自 `Schema.getDomains`，**没有 `commands`、`events`、`types`、`parameters`、`returns`**。因此：
-
-- Playwright `connectOverCDP`、Puppeteer `connectOverCDP` 只依赖 `/json/version` + 浏览器级 WS，不受影响；
-- `chrome-remote-interface` 的 `Protocol()`、依赖完整协议 JSON 做代码生成/类型检查/DevTools 元数据的客户端会失败或不完整；
-- 若要让该接口真正等同于 Chrome 的 `/json/protocol`，需要在守护进程内内置一份与目标浏览器版本匹配的完整 CDP protocol JSON（browser protocol + JS protocol），并让 `/json/protocol` 返回它；目前**未实现**。
+- 来源：`ChromeDevTools/devtools-protocol` master @`d9f7068cd1e7989d0fee0811fcc89561d01269eb`，把 `json/browser_protocol.json`（54 个 domain）与 `json/js_protocol.json`（6 个 domain）合并成一个 `{"version":{"major":"1","minor":"3"},"domains":[...]}`（60 个 domain，无重名）；生成时常量化后按 16 KB 分块写入 `cpp/protocol_json.h`，随 exe 内置，离线可用。
+- 每个 domain 带完整的 `commands` / `events` / `types` / `parameters` / `returns`；`chrome-remote-interface` 的 `Protocol()` 等依赖完整协议定义的客户端可用。
+- 这是协议快照（version 1.3，与 Chromium/Edge 的 CDP 协议版本号一致）；上游可见的新实验特性以上游 `Schema.getDomains` 为准，不在快照内。上游返回非 404 时仍原样透传浏览器的 `/json/protocol`。
+- Python / Node 参考实现仍是 `Schema.getDomains` 骨架，未同步该能力。
 
 ## Firefox：不兼容，为什么
 
@@ -94,4 +85,4 @@ WebSocket 侧：
 - **C++ 是生产实现**：Windows exe 产物来自 C++，实际部署的 daemon 也应只跑 C++ 版本。
 - **Python 版本**：用于本地开发、阅读参考和回归测试便利，保留；但新特性不要求追平。
 - **Node 版本**：可选参考实现，不服务任何生产部署；可冻结在现有能力。
-- 因此 `edge://inspect` 兜底、完整 `/json/protocol`、未来可能的 Firefox 翻译层等后续能力，**只需在 C++ 中实现**，不需要三端同步。当前三端都实现了同一套 HTTP 404 兜底（含同样的 `/json/protocol` 骨架限制）。
+- 因此 `edge://inspect` 兜底、完整 `/json/protocol`、未来可能的 Firefox 翻译层等后续能力，**只需在 C++ 中实现**，不需要三端同步。当前 C++ 已补齐完整 `/json/protocol`、`/json/new` 的 PUT-only/原生 URL/`for_tab`、`/devtools/browser` 前缀 WS、`/devtools/*` 302 等；Python / Node 仍停在旧的 HTTP 404 兜底（`/json/protocol` 骨架、`/json/new` 兼容 GET）。
