@@ -365,7 +365,7 @@ def test_synthesized_json_version(name, base_cmd, tmpdir):
             # 6) /devtools/browser 任意 uuid 前缀都可作为浏览器级 WS（Chromium 前缀匹配）
             wb = ws_smoke.WSClient("127.0.0.1", listen_port, "/devtools/browser/other-uuid")
             wb.send_text({"id": 1, "method": "Browser.getVersion"})
-            rvb = ws_smoke.recv_until_id(wb, 1)
+            rvb, _ = ws_smoke.recv_until_id(wb, 1)
             assert rvb.get("result", {}).get("product") == "MockEdge/1.0", rvb
             wb.close()
 
