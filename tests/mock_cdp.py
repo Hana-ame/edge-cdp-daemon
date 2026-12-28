@@ -35,6 +35,7 @@ STATE = {
     "activate_count": 0,
     "http_activate_count": 0,
     "last_create_target_params": None,
+    "browser_version": None,
 }
 PNG = base64.b64encode(bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
@@ -195,9 +196,19 @@ def handle(msg):
             STATE["activate_count"] += 1
         return {}
     if m == "Browser.getVersion":
+        with STATE_LOCK:
+            bv = STATE.get("browser_version")
+        if bv:
+            return dict(bv)
         return {"product": "MockEdge/1.0", "protocolVersion": "1.3"}
     if m == "Target.getTargets":
         return {"targetInfos": STATE["targets"]}
+    if m == "Target.getTargetInfo":
+        tid = p.get("targetId")
+        for t in STATE["targets"]:
+            if t["targetId"] == tid:
+                return {"targetInfo": t}
+        raise MockError(-32602, "No target with given id found")
     if m == "Target.createTarget":
         with STATE_LOCK:
             STATE["last_create_target_params"] = dict(p)
@@ -251,6 +262,10 @@ def handle(msg):
             STATE["activate_count"] = 0
             STATE["http_activate_count"] = 0
             STATE["last_create_target_params"] = None
+        return {}
+    if m == "Mock.setBrowserVersion":
+        with STATE_LOCK:
+            STATE["browser_version"] = dict(p) if p else None
         return {}
     if m == "Mock.echoDeep":
         depth = int(p.get("depth", 250))

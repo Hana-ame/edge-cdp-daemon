@@ -335,7 +335,7 @@ def test_synthesized_json_version(name, base_cmd, tmpdir):
             st_rn, _, b_rn = raw("PUT", "/json/new?https://raw.example.com/a%20b&for_tab")
             assert st_rn == 200, (st_rn, b_rn)
             rt = json.loads(b_rn.decode("utf-8"))
-            assert rt["type"] == "tab" and rt["url"] == "https://raw.example.com/a b", rt
+            assert rt["type"] == "tab" and rt["url"] == "https://raw.example.com/a%20b", rt
             assert rt["id"] and rt["webSocketDebuggerUrl"] == f"ws://{host}/devtools/page/{rt['id']}", rt
             st_ld, _, b_ld = raw("GET", "/json/list")
             ids_d = [x["id"] for x in json.loads(b_ld.decode("utf-8"))]
@@ -347,9 +347,11 @@ def test_synthesized_json_version(name, base_cmd, tmpdir):
             assert st_lt2 == 200 and any(
                 x["id"] == rt["id"] for x in json.loads(b_lt2.decode("utf-8"))), b_lt2
 
-            # 4) /json/protocol 返回完整内嵌协议（不是 Schema.getDomains 骨架）
+            # 4) /json/protocol 返回完整内嵌协议（Edge 159.0.4402.78 的 /json/protocol 快照）
             domains = proto.get("domains", [])
-            assert len(domains) >= 50, len(domains)
+            assert len(domains) == 62, len(domains)
+            dnames = {d.get("domain") for d in domains}
+            assert {"EdgeDOMMemory", "EdgeDevToolsSnapshot", "EdgeTesting"} <= dnames, "Edge domains missing"
             runtime = next((d for d in domains if d.get("domain") == "Runtime"), None)
             page_dom = next((d for d in domains if d.get("domain") == "Page"), None)
             assert runtime and any(c.get("name") == "evaluate" for c in runtime.get("commands", [])), "Runtime.evaluate missing"
@@ -362,11 +364,39 @@ def test_synthesized_json_version(name, base_cmd, tmpdir):
                 "devtools://devtools/bundled/inspector.html?ws=127.0.0.1:1/devtools/page/T1"), h_dv
             assert b_dv == b"", b_dv
 
-            # 6) /devtools/browser 任意 uuid 前缀都可作为浏览器级 WS（Chromium 前缀匹配）
-            wb = ws_smoke.WSClient("127.0.0.1", listen_port, "/devtools/browser/other-uuid")
-            wb.send_text({"id": 1, "method": "Browser.getVersion"})
-            rvb, _ = ws_smoke.recv_until_id(wb, 1)
-            assert rvb.get("result", {}).get("product") == "MockEdge/1.0", rvb
+            # 6) /json/activate|close 错误响应的 content-type 与安全响应头对齐 Chromium
+            st_an, h_an, b_an = raw("GET", "/json/activate/NOPE")
+            assert st_an == 404 and h_an.get("content-type") == "application/json; charset=UTF-8", (st_an, h_an)
+            assert h_an.get("cross-origin-opener-policy") == "same-origin", h_an
+            assert h_an.get("x-frame-options") == "DENY", h_an
+
+            # 7) WS /devtools/browser 只接受精确 uuid（Edge 159 实测：其他 uuid 返回 404）
+            try:
+                ws_smoke.WSClient("127.0.0.1", listen_port, "/devtools/browser/other-uuid")
+                raise AssertionError("wrong browser uuid should be rejected")
+            except ConnectionError as e:
+                assert " 404 " in str(e) + " ", e
+
+            # 8) 切到 Edge 产品串后：WebKit-Version 包装 + Edge 风格 devtoolsFrontendUrl
+            wb = ws_smoke.WSClient("127.0.0.1", listen_port, ws_smoke.WS_PATH)
+            wb.send_text({"id": 1, "method": "Mock.setBrowserVersion", "params": {
+                "product": "Edg/159.0.4402.78",
+                "protocolVersion": "1.3",
+                "revision": "@61046c966d521af1a09faa023fb22cbcbb7fe70e",
+                "userAgent": "MockUA/1.0",
+                "jsVersion": "11.0",
+            }})
+            rset, _ = ws_smoke.recv_until_id(wb, 1)
+            assert "error" not in rset, rset
+            st_v3, _, b_v3 = raw("GET", "/json/version")
+            v3 = json.loads(b_v3.decode("utf-8"))
+            assert v3.get("Browser") == "Edg/159.0.4402.78", v3
+            assert v3.get("WebKit-Version") == "537.36 (@61046c966d521af1a09faa023fb22cbcbb7fe70e)", v3
+            st_l5, _, b_l5 = raw("GET", "/json/list")
+            e0 = json.loads(b_l5.decode("utf-8"))[0]
+            assert e0.get("devtoolsFrontendUrl") == (
+                "https://aka.ms/docs-landing-page/serve_rev/@61046c966d521af1a09faa023fb22cbcbb7fe70e/"
+                f"inspector.html?ws={host}/devtools/page/T1"), e0
             wb.close()
 
         # GET /：合成一个可读的 HTML 首页

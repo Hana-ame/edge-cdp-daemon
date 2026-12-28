@@ -2419,14 +2419,51 @@ static void parse_json_new_query(const std::string& target, std::string& out_url
                 for (char& ch : v) if (ch == '+') ch = ' ';
                 out_url = url_decode(v);
             } else {
-                out_url = url_decode(c);
+                // Chromium passes the raw query component through as the URL without
+                // percent-decoding it (Edge 159 keeps %20 in the opened target URL).
+                out_url = c;
             }
         }
     }
     if (out_url.empty()) out_url = "about:blank";
 }
 
-static Json synth_target_entry(const Json& ti, const std::string& req_host) {
+struct FrontendTemplate {
+    bool edge = false;
+    std::string revision;  // e.g. "@61046c966d521af1a09faa023fb22cbcbb7fe70e"
+};
+
+static FrontendTemplate fetch_frontend_template(Upstream* upstream) {
+    FrontendTemplate ft;
+    if (!upstream) return ft;
+    try {
+        Json r = upstream->invoke("Browser.getVersion", Json::obj(), 5000);
+        const Json* prod = r.get("product");
+        const Json* rev = r.get("revision");
+        if (prod && prod->type == Json::STR && prod->s.rfind("Edg/", 0) == 0 &&
+            rev && rev->type == Json::STR && !rev->s.empty()) {
+            ft.edge = true;
+            ft.revision = rev->s;
+        }
+    } catch (...) {}
+    return ft;
+}
+
+static std::string target_frontend_url(const Json& ti, const std::string& id, const std::string& req_host,
+                                       const FrontendTemplate& ft) {
+    std::string page = "inspector.html";
+    const Json* tp = ti.get("type");
+    if (tp && tp->type == Json::STR && (tp->s == "service_worker" || tp->s == "shared_worker")) {
+        page = "worker_app.html";
+    }
+    if (ft.edge && !ft.revision.empty()) {
+        return "https://aka.ms/docs-landing-page/serve_rev/" + ft.revision + "/" + page +
+               "?ws=" + req_host + "/devtools/page/" + id;
+    }
+    return "devtools://devtools/bundled/" + page + "?ws=" + req_host + "/devtools/page/" + id;
+}
+
+static Json synth_target_entry(const Json& ti, const std::string& req_host, const FrontendTemplate& ft) {
     auto s = [&](const char* key) -> std::string {
         const Json* v = ti.get(key);
         return (v && v->type == Json::STR) ? v->s : "";
@@ -2435,7 +2472,7 @@ static Json synth_target_entry(const Json& ti, const std::string& req_host) {
     if (id.empty()) id = s("id");
     Json e = Json::obj();
     e.set("description", Json::str(s("description")));
-    e.set("devtoolsFrontendUrl", Json::str("devtools://devtools/bundled/inspector.html?ws=" + req_host + "/devtools/page/" + id));
+    e.set("devtoolsFrontendUrl", Json::str(target_frontend_url(ti, id, req_host, ft)));
     e.set("id", Json::str(id));
     e.set("title", Json::str(s("title")));
     e.set("type", Json::str(s("type")));
@@ -2465,11 +2502,19 @@ static std::string synth_json_version(const std::string& req_host, Upstream* ups
             static const char* const fields[][2] = {
                 {"product", "Browser"}, {"protocolVersion", "Protocol-Version"},
                 {"userAgent", "User-Agent"}, {"jsVersion", "V8-Version"},
-                {"revision", "WebKit-Version"},
             };
             for (const auto& f : fields) {
                 const Json* val = r.get(f[0]);
                 if (val && val->type == Json::STR && !val->s.empty()) v.set(f[1], Json::str(val->s));
+            }
+            // Chromium's HTTP /json/version reports WebKit-Version as
+            // "537.36 (<revision>)"; Browser.getVersion returns revision alone
+            // on Edge (e.g. "@61046c..."), so wrap it the same way.
+            const Json* rev = r.get("revision");
+            if (rev && rev->type == Json::STR && !rev->s.empty()) {
+                std::string wv = rev->s;
+                if (wv.find("537.36") == std::string::npos) wv = "537.36 (" + wv + ")";
+                v.set("WebKit-Version", Json::str(wv));
             }
         } catch (...) {
             // Upstream metadata is best-effort; webSocketDebuggerUrl alone is enough for CDP clients.
@@ -2488,6 +2533,7 @@ static Json synth_json_list(const std::string& req_host, Upstream* upstream, boo
     if (!upstream) return arr;
     try {
         Json r = upstream->invoke("Target.getTargets", Json::obj(), 5000);
+        FrontendTemplate ft = fetch_frontend_template(upstream);
         const Json* infos = r.get("targetInfos");
         if (infos && infos->type == Json::ARR) {
             for (const Json& ti : infos->a) {
@@ -2496,7 +2542,7 @@ static Json synth_json_list(const std::string& req_host, Upstream* upstream, boo
                     if (tp->s == "browser") continue;
                     if (tp->s == "tab" && !for_tab) continue;
                 }
-                arr.a.push_back(synth_target_entry(ti, req_host));
+                arr.a.push_back(synth_target_entry(ti, req_host, ft));
             }
         }
     } catch (...) {
@@ -2537,8 +2583,18 @@ static bool synth_json_new(const std::string& req_host, const std::string& url, 
         ti.set("type", Json::str(for_tab ? "tab" : "page"));
         ti.set("title", Json::str(""));
         ti.set("url", Json::str(u));
+        // Prefer the browser's own target descriptor (canonical URL/title/type,
+        // e.g. Edge canonicalizes spaces back to %20 and gives tab targets url "").
+        try {
+            Json gp = Json::obj();
+            gp.set("targetId", Json::str(id));
+            Json gr = upstream->invoke("Target.getTargetInfo", std::move(gp), 5000);
+            const Json* info = gr.get("targetInfo");
+            if (info && info->type == Json::OBJ) ti = *info;
+        } catch (...) {}
+        FrontendTemplate ft = fetch_frontend_template(upstream);
         out_status = 200;
-        out_body = synth_target_entry(ti, req_host).dump();
+        out_body = synth_target_entry(ti, req_host, ft).dump();
         return true;
     } catch (const std::exception& e) {
         out_status = 500;
@@ -2687,12 +2743,12 @@ static bool proxy_http(sock_t client, const HttpRequest& req, const std::string&
             std::string id = url_decode(req_path.substr(std::strlen("/json/activate/")));
             if (synth_json_activate(id, upstream)) {
                 sbody = "Target activated";
-                syn_ctype = "text/plain; charset=UTF-8";
+                syn_ctype = "application/json; charset=UTF-8";
             } else {
                 syn_status = 404;
                 syn_reason = "Not Found";
                 sbody = "No such target id: " + id;
-                syn_ctype = "text/plain; charset=UTF-8";
+                syn_ctype = "application/json; charset=UTF-8";
             }
             handled = true;
         } else if (req.method == "GET" && req_path.rfind("/json/close/", 0) == 0 &&
@@ -2700,12 +2756,12 @@ static bool proxy_http(sock_t client, const HttpRequest& req, const std::string&
             std::string id = url_decode(req_path.substr(std::strlen("/json/close/")));
             if (synth_json_close(id, upstream)) {
                 sbody = "Target is closing";
-                syn_ctype = "text/plain; charset=UTF-8";
+                syn_ctype = "application/json; charset=UTF-8";
             } else {
                 syn_status = 404;
                 syn_reason = "Not Found";
                 sbody = "No such target id: " + id;
-                syn_ctype = "text/plain; charset=UTF-8";
+                syn_ctype = "application/json; charset=UTF-8";
             }
             handled = true;
         } else if (m_get_head && req_path.rfind("/devtools/", 0) == 0 &&
@@ -2737,7 +2793,12 @@ static bool proxy_http(sock_t client, const HttpRequest& req, const std::string&
             bool ka = client_wants_keepalive(req);
             std::string out = "HTTP/1.1 " + std::to_string(syn_status) + " " + syn_reason + "\r\n";
             out += "Content-Type: " + syn_ctype + "\r\n";
-            out += "Cache-Control: no-cache\r\n";
+            // Same security headers Chromium's DevToolsHttpHandler adds to every response.
+            out += "Cross-Origin-Opener-Policy: same-origin\r\n";
+            out += "Cross-Origin-Embedder-Policy: require-corp\r\n";
+            out += "Cross-Origin-Resource-Policy: same-origin\r\n";
+            out += "X-Frame-Options: DENY\r\n";
+            out += "Content-Security-Policy: frame-ancestors 'none'\r\n";
             if (!syn_location.empty()) out += "Location: " + syn_location + "\r\n";
             if (req_path == "/") {
                 out += std::string("X-CDP-Daemon-Auth: ") + (AUTH_TOKEN.empty() ? "off" : "on") + "\r\n";
@@ -2796,7 +2857,7 @@ static void handle_ws(sock_t& client, const HttpRequest& req, std::string& lefto
 
     std::string kind;
     std::string main_session;
-    if (target.rfind("/devtools/browser", 0) == 0) {
+    if (target == BROWSER_WS_PATH) {
         kind = "browser";
     } else if (target.rfind("/devtools/page/", 0) == 0 && target.size() > std::strlen("/devtools/page/")) {
         std::string target_id = url_decode(target.substr(std::strlen("/devtools/page/")));
