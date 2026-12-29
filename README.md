@@ -5,7 +5,7 @@
 C++ 是生产实现；Python、Node 为不依赖第三方库的单文件参考实现，当前功能与 C++ 对齐，后续新特性不要求三端同步（见 [docs/compatibility.md](docs/compatibility.md#python--node-版本的必要性)）。
 
 - **默认开放（`0.0.0.0` + 无鉴权）**：默认监听 `0.0.0.0` 且**不开启 Bearer 鉴权**，开箱即用（可用 `--host` / `CDP_DAEMON_HOST` 改绑 `127.0.0.1`，可用 `--token` / `CDP_DAEMON_TOKEN` 开启鉴权）。
-- **鉴权状态自述**：访问 `GET /` 会在页面顶部与响应头 `X-CDP-Daemon-Auth: on|off` 中提示当前鉴权开关状态，以及在哪里配置/传入鉴权令牌；开启鉴权后未授权请求的 `401` 响应体也会同样提示。
+- **鉴权访问控制**：默认不开启 Bearer 鉴权；开启后（`--token` / `CDP_DAEMON_TOKEN`）所有 HTTP 与 WS 请求必须带 `Authorization: Bearer <token>`，未授权时返回 `401`（响应体提示配置/传参方式并附 `WWW-Authenticate: Bearer` 与 `X-CDP-Daemon-Auth: on`）。`GET /` 在授权通过后与 Chrome/Edge 一致返回 200 空 body，不再注入额外 HTML/自定义头。
 - **跨站防护**：任何带 `Origin` 的 HTTP 或 WS 请求返回 `403`；监听地址设为回环（如 `127.0.0.1`）时，非回环 `Host` 返回 `421`。
 - **防误操作**：下游 `Browser.close`（含无 `id` 消息）本地返回 `{}` 不转发；客户端断开自动 detach 其 session，并销毁其创建的 `BrowserContext`（含在途响应竞态清理）。
 - **防打扰**：`--no-focus` 给 `Target.createTarget` 注入 `background:true`，并本地屏蔽 WS 上的 `Target.activateTarget` / `Page.bringToFront`（含无 `id` 消息）以及 HTTP `GET /json/activate/<id>`。
@@ -63,7 +63,7 @@ g++ -std=c++17 -O2 -pthread -o edge-cdp-daemon-cpp.exe cpp/cdp_daemon.cpp -lws2_
 ### 默认开放模式直接调用
 
 ```bash
-curl "http://127.0.0.1:9411/"                 # 首页顶部显示 Auth: OFF 及配置/传参提示
+curl "http://127.0.0.1:9411/"                 # 与 Chrome/Edge 一致：200 text/html 空 body
 curl "http://127.0.0.1:9411/json/version"
 curl "http://127.0.0.1:9411/json/list"
 curl "http://127.0.0.1:9411/json/protocol"
@@ -99,21 +99,20 @@ const browser = await chromium.connectOverCDP("http://127.0.0.1:9411", { headers
 
 ### HTTP：透明代理到浏览器调试端口
 
-任何 HTTP 方法/路径都原样转发给浏览器，状态码、响应体格式与浏览器一致；只做三件事：
+任何 HTTP 方法/路径都原样转发给浏览器，状态码、响应体格式与浏览器一致；只做两件事：
 1. 把响应里的浏览器地址（`127.0.0.1:<浏览器端口>` / `localhost:<浏览器端口>` / `[::1]:<浏览器端口>`）改写为客户端请求守护进程时使用的 `Host`，使返回的 `webSocketDebuggerUrl` / `devtoolsFrontendUrl` 指向守护进程（包括局域网 IP 访问场景）。
-2. 对 `GET /` 注入一行当前鉴权开关状态提示（`Auth: ON` / `Auth: OFF`）以及 `--token` / `CDP_DAEMON_TOKEN` / `Authorization: Bearer <key>` 提示，并附加响应头 `X-CDP-Daemon-Auth: on|off`。
-3. **Edge 调试通道 HTTP 404 兜底**：Edge 的 edge://inspect「允许远程调试」通道只接受 DevTools WebSocket，对任何 HTTP 请求（包括 `/json/version`、`/json/list`、`/json/new` 等）都返回 `404`。当上游对这些标准调试 HTTP 路径返回 `404` 时，守护进程改用浏览器级 CDP 在本地合成标准 HTTP 路由的响应（行为按 Edge 159 实测对齐）：`/json/version` 由 `Browser.getVersion` 合成（含 `File-Path-Style`，`WebKit-Version` 按 Chromium 写成 `537.36 (<revision>)`）；`/json/list`、`/json` 由 `Target.getTargets` 合成（过滤 `tab`/`browser`，带 `?for_tab` 时保留 `tab`；target 条目带上游的 `faviconUrl` / `parentId`，Edge 产品时 `devtoolsFrontendUrl` 用 `https://aka.ms/docs-landing-page/serve_rev/<revision>/inspector.html?ws=...`，worker 用 `worker_app.html`），每个 target 的 `webSocketDebuggerUrl` 指向本守护进程 `/devtools/page/<id>`；`/json/new` 只接受 `PUT`（`GET` 返回 `405`），同时兼容 Chromium 原生 `/json/new?<url>` 与 `?url=<url>` 两种写法、支持 `for_tab`（向 `Target.createTarget` 传 `forTab:true`），调 `Target.createTarget` 后再用 `Target.getTargetInfo` 取浏览器规范化后的目标描述（兼容旧扩展 `?url=` 是相对 Edge 的有意偏差）；`/json/activate/<id>` 调 `Target.activateTarget`、`/json/close/<id>` 调 `Target.closeTarget`（成功/404 均返回 `application/json; charset=UTF-8`）；`/json/protocol` 返回内嵌的完整 CDP protocol JSON（Edge 159.0.4402.78 的 `/json/protocol` 快照，62 个 domain，见 `cpp/protocol_json.h`）；`/` 返回 HTML 首页；`/devtools/*`（如 `/devtools/inspector.html?ws=...`）302 到浏览器内置的 `devtools://devtools/bundled/*` 对应路径（保留查询串；Edge 普通调试口会直接 200 返回前端文件，这里因不内嵌整套前端资源选择 302）。合成响应带 Chromium 同款 5 个安全头（COOP/COEP/CORP/X-Frame-Options/CSP）。所有地址都按客户端请求的 `Host` 改写。这样 `chromium.connectOverCDP("http://<host>:<port>")`、Puppeteer 等标准 CDP 客户端可以直接连接；上游正常提供 HTTP 时（常规 `--remote-debugging-port`）仍原样透传。浏览器兼容范围与限制见 [docs/compatibility.md](docs/compatibility.md)。
+2. **Edge 调试通道 HTTP 404 兜底**：Edge 的 edge://inspect「允许远程调试」通道只接受 DevTools WebSocket，对任何 HTTP 请求（包括 `/json/version`、`/json/list`、`/json/new` 等）都返回 `404`。当上游 HTTP 返回 `404` 时，守护进程改用浏览器级 CDP 在本地按 Chrome 159 / Edge 159 实测对齐的公共行为合成响应（浏览器之间不一致的项按 `Browser.getVersion` 的 product 分支，见 `docs/compatibility.md`）：`/json/version` 由 `Browser.getVersion` 合成（映射 `Browser`/`Protocol-Version`/`User-Agent`/`V8-Version`，`WebKit-Version` 写成 `537.36 (<revision>)`，按平台补 `File-Path-Style`）；`/json/list`、`/json` 由 `Target.getTargets` 合成（过滤 `tab`/`browser`，带 `?for_tab` 时保留 `tab`；target 条目带上游的 `faviconUrl`/`parentId`；`devtoolsFrontendUrl` 在 Edge 产品下用 `https://aka.ms/docs-landing-page/serve_rev/<revision>/inspector.html?ws=...`，Chrome/其他产品下用 `https://chrome-devtools-frontend.appspot.com/serve_rev/<revision>/inspector.html?ws=...`，worker 用 `worker_app.html`）；`/json/new` 只接受 `PUT`（其他方法 `405`），按 Chromium 规则把原始 query 组件（去掉 `for_tab`）直接作为 URL（不做 `%` 解码、不把 `url=` 当旧接口参数；`?url=...` 与两种浏览器一样按非法 URL 处理成 `about:blank`），支持 `for_tab`（传 `forTab:true`）与 `--no-focus`（`background:true`），调 `Target.createTarget` 后再用 `Target.getTargetInfo` 取浏览器规范化后的目标描述；`/json/activate/<id>` 调 `Target.activateTarget`、`/json/close/<id>` 调 `Target.closeTarget`（成功/404 均 `application/json; charset=UTF-8`）；`/json/protocol` 按产品返回内嵌的完整 CDP protocol JSON 快照（Chrome 159.0.8154.112：59 个 domain，`cpp/protocol_chrome_json.h`；Edge 159.0.4402.78：62 个 domain，`cpp/protocol_json.h`）；`GET /` 返回 200 `text/html; charset=UTF-8` 空 body；未知路径返回 404 `text/html` 空 body；`/devtools/*`（如 `/devtools/inspector.html?ws=...`）在 404 兜底下仍 302 到 `devtools://devtools/bundled/*`（保留查询串；两种浏览器常规调试口会直接 200 返回内置前端文件，这是当前唯一保留的 HTTP 响应行为差异，因为未内嵌整套前端资源）。合成响应带 Chromium 同款 5 个安全头（COOP/COEP/CORP/X-Frame-Options/CSP）且不带 `Cache-Control`。所有地址都按客户端请求的 `Host` 改写。这样 `chromium.connectOverCDP("http://<host>:<port>")`、Puppeteer 等标准 CDP 客户端可以直接连接；上游正常提供 HTTP 时（常规 `--remote-debugging-port`）仍原样透传。浏览器兼容范围与限制见 [docs/compatibility.md](docs/compatibility.md)。
 
 浏览器提供的标准接口例如：
 
 | 路径 | 说明 |
 | --- | --- |
-| `GET /` | 浏览器调试端口首页（附加鉴权状态提示与 `X-CDP-Daemon-Auth` 响应头；上游 404 时本地合成 HTML 首页） |
+| `GET /` | 浏览器调试端口首页（与 Chrome/Edge 一致：200 `text/html; charset=UTF-8` 空 body） |
 | `GET /json/version` | 浏览器版本信息 + `webSocketDebuggerUrl`（已改写指向 daemon；上游 404 时由 `Browser.getVersion` 本地合成，附 `File-Path-Style`） |
-| `GET /json/list`、`GET /json` | target 列表 + 每个 target 的 `webSocketDebuggerUrl`（已改写；上游 404 时由 `Target.getTargets` 本地合成，支持 `?for_tab`，带 `faviconUrl`/`parentId`） |
-| `GET /json/protocol` | CDP 协议定义（上游 404 时返回内嵌的完整 protocol JSON） |
-| `PUT /json/new?url=...`（也兼容 Chromium 原生 `/json/new?<url>`；只接受 PUT，GET 返回 405） | 新建标签页（上游 404 时由 `Target.createTarget` 合成；支持 `for_tab` 传 `forTab:true`；`--no-focus` 注入 `background:true`） |
-| `GET /devtools/*` | 上游 404 时 302 到 `devtools://devtools/bundled/*`（如 `/devtools/inspector.html?ws=...`） |
+| `GET /json/list`、`GET /json` | target 列表 + 每个 target 的 `webSocketDebuggerUrl`（已改写；上游 404 时由 `Target.getTargets` 本地合成，支持 `?for_tab`，带 `faviconUrl`/`parentId`；`devtoolsFrontendUrl` 按 Chrome appspot / Edge aka.ms 产品模板生成） |
+| `GET /json/protocol` | CDP 协议定义（上游 404 时按产品返回内嵌完整 protocol JSON：Chrome 59 domain / Edge 62 domain） |
+| `PUT /json/new?<url>`（只接受 PUT，GET 返回 405；`?url=...` 与浏览器一样按非法原始 URL 处理为 `about:blank`） | 新建标签页（上游 404 时由 `Target.createTarget` 合成；支持 `for_tab` 传 `forTab:true`；`--no-focus` 注入 `background:true`） |
+| `GET /devtools/*` | 上游 404 时 302 到 `devtools://devtools/bundled/*`（如 `/devtools/inspector.html?ws=...`；浏览器常规调试口是 200 返回前端资源，当前未内嵌整套前端资源，保留 302 差异） |
 | `GET /json/activate/<id>` | 激活标签页（`--no-focus` 时本地屏蔽不转发；上游 404 时由 `Target.activateTarget` 合成） |
 | `GET /json/close/<id>` | 关闭标签页（上游 404 时由 `Target.closeTarget` 合成） |
 
@@ -181,7 +180,7 @@ Windows 监听 socket 使用 `SO_EXCLUSIVEADDRUSE`，避免同端口被其他进
 
 仓库提供三份测试脚本：
 - `tests/mock_cdp.py`：同端口模拟浏览器调试 HTTP 接口与浏览器级 WebSocket。
-- `tests/ws_smoke.py`：覆盖 HTTP 透传与 URL 改写、`GET /` 鉴权提示、安全门禁（`401` / `403` / `421` / 重复头）、`chunked` / `413` / `400`、`Browser.close` 本地拦截（含无 `id`）、260 层深层 JSON、在途 `createBrowserContext` / `attachToTarget` 断开清理、多客户端 `setAutoAttach` 隔离、`1002` / `1009` 错误关闭与上游断开退出。
+- `tests/ws_smoke.py`：覆盖 HTTP 透传与 URL 改写、`GET /` 与浏览器一致的响应（参考实现仍注入 banner 时兼容断言）、安全门禁（`401` / `403` / `421` / 重复头）、`chunked` / `413` / `400`、`Browser.close` 本地拦截（含无 `id`）、260 层深层 JSON、在途 `createBrowserContext` / `attachToTarget` 断开清理、多客户端 `setAutoAttach` 隔离、`1002` / `1009` 错误关闭与上游断开退出。
 - `tests/regression_test.py`：一键对 Python / Node / C++ 三端执行全量回归，额外验证缺失/大小写错误的 `Sec-WebSocket-Accept` 拒绝、默认 `0.0.0.0` + 无鉴权模式、`--host 127.0.0.1` 回环限制、`--no-focus`（WS + HTTP）、`--log` 审计脱敏与毫秒时间戳、以及并发快连快断压测。
 
 ```bash

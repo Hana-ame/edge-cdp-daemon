@@ -165,7 +165,7 @@ def test_bad_upstream_accept(name, base_cmd, tmpdir):
 
 
 def test_open_mode_default(name, base_cmd, port_file):
-    """验证默认不开启 auth（不设 --token / CDP_DAEMON_TOKEN）且 GET / 提示 auth 关闭及配置位置。"""
+    """验证默认不开 auth，且 GET / 与 Chrome/Edge 一致（200 text/html; charset=UTF-8 空 body）。"""
     listen_port = free_port()
     env = dict(os.environ)
     env["CDP_DEVTOOLS_PORT_FILE"] = str(port_file)
@@ -186,13 +186,19 @@ def test_open_mode_default(name, base_cmd, port_file):
         st, _, b = ws_smoke.http_req(listen_port, "/json/version")
         assert st == 200 and b"webSocketDebuggerUrl" in b, (st, b)
 
-        # GET / 明确提示 Auth: OFF 与 --token / CDP_DAEMON_TOKEN / Authorization: Bearer
+        # GET / 与 Chrome/Edge 一致：200 text/html; charset=UTF-8，空 body，不带 daemon 自定义头
         st, h, b = ws_smoke.http_req(listen_port, "/")
-        assert st == 200, (st, b)
-        assert h.get("x-cdp-daemon-auth") == "off", h
-        assert b"Auth: OFF" in b, b
-        assert b"--token" in b and b"CDP_DAEMON_TOKEN" in b and b"Authorization: Bearer" in b, b
-        assert b"Inspectable pages" in b, b
+        assert st == 200, (st, h, b)
+        if name == "cpp":
+            # C++ 与 Chrome/Edge 一致：200 text/html; charset=UTF-8，空 body，不带 daemon 自定义头
+            assert h.get("content-type") == "text/html; charset=UTF-8", h
+            assert b == b"", b
+            assert "x-cdp-daemon-auth" not in h, h
+        else:
+            # Python/Node 参考实现保留旧鉴权 banner
+            assert h.get("x-cdp-daemon-auth") == "off", h
+            assert b"Auth: OFF" in b, b
+            assert b"--token" in b and b"CDP_DAEMON_TOKEN" in b and b"Authorization: Bearer" in b, b
 
         # 无 Authorization 头可直接建立 WS 连接并收发 CDP
         c = ws_smoke.WSClient("127.0.0.1", listen_port, ws_smoke.WS_PATH)
@@ -283,13 +289,15 @@ def test_synthesized_json_version(name, base_cmd, tmpdir):
             assert arr[0]["webSocketDebuggerUrl"] == f"ws://{host}/devtools/page/T1", arr[0]
             assert f"ws={host}/devtools/page/T1" in arr[0]["devtoolsFrontendUrl"], arr[0]
 
-        # PUT /json/new?url=...：调用 Target.createTarget
+        # PUT /json/new?url=...：Chrome/Edge 把整个 "url=..." 当原始 URL 解析（非法 -> about:blank）；
+        # C++ 生产实现与浏览器一致，Python/Node 参考实现保留旧的 ?url= 兼容行为。
         st_n, _, b_n = raw("PUT", "/json/new?url=https%3A%2F%2Fexample.com%2Fa%20b")
         assert st_n == 200, (st_n, b_n)
         new_t = json.loads(b_n.decode("utf-8"))
         new_id = new_t["id"]
         assert new_id and new_id != "T1", new_t
-        assert new_t["type"] == "page" and new_t["url"] == "https://example.com/a b", new_t
+        expected_url = "about:blank" if name == "cpp" else "https://example.com/a b"
+        assert new_t["type"] == "page" and new_t["url"] == expected_url, new_t
         assert new_t["webSocketDebuggerUrl"] == f"ws://{host}/devtools/page/{new_id}", new_t
 
         # /json/activate/<id>：调用 Target.activateTarget；不存在返回 404
@@ -335,7 +343,7 @@ def test_synthesized_json_version(name, base_cmd, tmpdir):
             st_rn, _, b_rn = raw("PUT", "/json/new?https://raw.example.com/a%20b&for_tab")
             assert st_rn == 200, (st_rn, b_rn)
             rt = json.loads(b_rn.decode("utf-8"))
-            assert rt["type"] == "tab" and rt["url"] == "https://raw.example.com/a%20b", rt
+            assert rt["type"] == "tab" and rt["url"] == "", rt
             assert rt["id"] and rt["webSocketDebuggerUrl"] == f"ws://{host}/devtools/page/{rt['id']}", rt
             st_ld, _, b_ld = raw("GET", "/json/list")
             ids_d = [x["id"] for x in json.loads(b_ld.decode("utf-8"))]
@@ -347,13 +355,40 @@ def test_synthesized_json_version(name, base_cmd, tmpdir):
             assert st_lt2 == 200 and any(
                 x["id"] == rt["id"] for x in json.loads(b_lt2.decode("utf-8"))), b_lt2
 
-            # 4) /json/protocol 返回完整内嵌协议（Edge 159.0.4402.78 的 /json/protocol 快照）
-            domains = proto.get("domains", [])
-            assert len(domains) == 62, len(domains)
-            dnames = {d.get("domain") for d in domains}
-            assert {"EdgeDOMMemory", "EdgeDevToolsSnapshot", "EdgeTesting"} <= dnames, "Edge domains missing"
-            runtime = next((d for d in domains if d.get("domain") == "Runtime"), None)
-            page_dom = next((d for d in domains if d.get("domain") == "Page"), None)
+            # 4) /json/* 按浏览器产品对齐：Chrome 用 appspot 前端模板 + Chrome 59-domain 协议，
+            #    Edge 用 aka.ms 前端模板 + Edge 62-domain 协议
+            wb = ws_smoke.WSClient("127.0.0.1", listen_port, ws_smoke.WS_PATH)
+            wb.send_text({"id": 10, "method": "Mock.setBrowserVersion", "params": {
+                "product": "Chrome/159.0.8154.112",
+                "protocolVersion": "1.3",
+                "revision": "@320e043c27115e490236803d38a3bac84239eff5",
+                "userAgent": "MockUA/1.0",
+                "jsVersion": "11.0",
+            }})
+            rset, _ = ws_smoke.recv_until_id(wb, 10)
+            assert "error" not in rset, rset
+            st_vc, _, b_vc = raw("GET", "/json/version")
+            vc = json.loads(b_vc.decode("utf-8"))
+            assert vc.get("Browser") == "Chrome/159.0.8154.112", vc
+            assert vc.get("WebKit-Version") == "537.36 (@320e043c27115e490236803d38a3bac84239eff5)", vc
+            st_lc, _, b_lc = raw("GET", "/json/list")
+            fc = json.loads(b_lc.decode("utf-8"))[0]
+            assert fc.get("devtoolsFrontendUrl") == (
+                "https://chrome-devtools-frontend.appspot.com/serve_rev/@320e043c27115e490236803d38a3bac84239eff5/"
+                f"inspector.html?ws={host}/devtools/page/T1"), fc
+            st_pc, _, b_pc = raw("GET", "/json/protocol")
+            assert st_pc == 200, st_pc
+            proto_c = json.loads(b_pc.decode("utf-8"))
+            dc = proto_c.get("domains", [])
+            assert len(dc) == 59, len(dc)
+            names_c = {d.get("domain") for d in dc}
+            assert not ({"EdgeDOMMemory", "EdgeDevToolsSnapshot", "EdgeTesting"} & names_c), names_c
+            target_c = next(d for d in dc if d.get("domain") == "Target")
+            ti_c = next(t for t in target_c.get("types", []) if t.get("id") == "TargetInfo")
+            props_c = {x.get("name") for x in ti_c.get("properties", [])}
+            assert "embedderData" in props_c and "pid" not in props_c, props_c
+            runtime = next((d for d in dc if d.get("domain") == "Runtime"), None)
+            page_dom = next((d for d in dc if d.get("domain") == "Page"), None)
             assert runtime and any(c.get("name") == "evaluate" for c in runtime.get("commands", [])), "Runtime.evaluate missing"
             assert page_dom and any(c.get("name") == "navigate" for c in page_dom.get("commands", [])), "Page.navigate missing"
 
@@ -370,23 +405,22 @@ def test_synthesized_json_version(name, base_cmd, tmpdir):
             assert h_an.get("cross-origin-opener-policy") == "same-origin", h_an
             assert h_an.get("x-frame-options") == "DENY", h_an
 
-            # 7) WS /devtools/browser 只接受精确 uuid（Edge 159 实测：其他 uuid 返回 404）
+            # 7) WS /devtools/browser 只接受精确 uuid（Chrome/Edge 159 实测：其他 uuid 返回 404）
             try:
                 ws_smoke.WSClient("127.0.0.1", listen_port, "/devtools/browser/other-uuid")
                 raise AssertionError("wrong browser uuid should be rejected")
             except ConnectionError as e:
                 assert " 404 " in str(e) + " ", e
 
-            # 8) 切到 Edge 产品串后：WebKit-Version 包装 + Edge 风格 devtoolsFrontendUrl
-            wb = ws_smoke.WSClient("127.0.0.1", listen_port, ws_smoke.WS_PATH)
-            wb.send_text({"id": 1, "method": "Mock.setBrowserVersion", "params": {
+            # 8) 切到 Edge 产品串后：WebKit-Version 包装 + Edge aka.ms 模板 + Edge 62-domain 协议
+            wb.send_text({"id": 11, "method": "Mock.setBrowserVersion", "params": {
                 "product": "Edg/159.0.4402.78",
                 "protocolVersion": "1.3",
                 "revision": "@61046c966d521af1a09faa023fb22cbcbb7fe70e",
                 "userAgent": "MockUA/1.0",
                 "jsVersion": "11.0",
             }})
-            rset, _ = ws_smoke.recv_until_id(wb, 1)
+            rset, _ = ws_smoke.recv_until_id(wb, 11)
             assert "error" not in rset, rset
             st_v3, _, b_v3 = raw("GET", "/json/version")
             v3 = json.loads(b_v3.decode("utf-8"))
@@ -397,17 +431,38 @@ def test_synthesized_json_version(name, base_cmd, tmpdir):
             assert e0.get("devtoolsFrontendUrl") == (
                 "https://aka.ms/docs-landing-page/serve_rev/@61046c966d521af1a09faa023fb22cbcbb7fe70e/"
                 f"inspector.html?ws={host}/devtools/page/T1"), e0
+            st_pe, _, b_pe = raw("GET", "/json/protocol")
+            assert st_pe == 200, st_pe
+            proto_e = json.loads(b_pe.decode("utf-8"))
+            de = proto_e.get("domains", [])
+            assert len(de) == 62, len(de)
+            names_e = {d.get("domain") for d in de}
+            assert {"EdgeDOMMemory", "EdgeDevToolsSnapshot", "EdgeTesting"} <= names_e, "Edge domains missing"
+            target_e = next(d for d in de if d.get("domain") == "Target")
+            ti_e = next(t for t in target_e.get("types", []) if t.get("id") == "TargetInfo")
+            props_e = {x.get("name") for x in ti_e.get("properties", [])}
+            assert "pid" in props_e, props_e
+            anim_e = next(d for d in de if d.get("domain") == "Animation")
+            assert any(e.get("name") == "svgAnimationRegistered" for e in anim_e.get("events", [])), anim_e
             wb.close()
 
-        # GET /：合成一个可读的 HTML 首页
-        st_r, _, b_r = raw("GET", "/")
-        assert st_r == 200, (st_r, b_r)
-        low = b_r.lower()
-        assert b"<html" in low and b"/json/list" in low and b"auth:" in low, b_r[:200]
+            # 9) / 与未知路径：与 Chrome/Edge 一致（/ 空 200 text/html; charset=UTF-8；未知路径空 404 text/html）
+            st_r, h_r, b_r = raw("GET", "/")
+            assert st_r == 200 and b_r == b"", (st_r, b_r)
+            assert h_r.get("content-type") == "text/html; charset=UTF-8", h_r
+            assert "x-cdp-daemon-auth" not in h_r, h_r
+            st_o, h_o, b_o = raw("GET", "/definitely-unknown")
+            assert st_o == 404 and b_o == b"", (st_o, b_o)
+            assert h_o.get("content-type") == "text/html", h_o
 
-        # 未知路径仍按上游 404 透传
-        st_o, _, _ = ws_smoke.http_req(listen_port, "/definitely-unknown")
-        assert st_o == 404, st_o
+        if name != "cpp":
+            # Python/Node 参考实现保留旧的合成 HTML 首页
+            st_r, _, b_r = raw("GET", "/")
+            assert st_r == 200, (st_r, b_r)
+            low = b_r.lower()
+            assert b"<html" in low and b"/json/list" in low and b"auth:" in low, b_r[:200]
+            st_o, _, _ = ws_smoke.http_req(listen_port, "/definitely-unknown")
+            assert st_o == 404, st_o
     finally:
         terminate_proc(proc)
         terminate_proc(mock_proc)

@@ -166,12 +166,10 @@ def handle_http(method, raw_path, headers, body):
             return text_response("Target is closing")
         return text_response("No such target id: " + tid, 404)
     if path == "/":
-        html = (
-            "<html><body><h1>Inspectable pages</h1>"
-            f'<a href="http://127.0.0.1:{PORT}/json/list">json/list</a></body></html>'
-        )
-        return text_response(html, 200, "text/html; charset=utf-8")
-    return text_response("Unknown path: " + path, 404)
+        # Chrome/Edge: 200 text/html; charset=UTF-8 with an empty body.
+        return 200, "text/html; charset=UTF-8", b""
+    # Chrome/Edge unknown path: 404 text/html with an empty body.
+    return 404, "text/html", b""
 
 
 def handle(msg):
@@ -212,7 +210,17 @@ def handle(msg):
     if m == "Target.createTarget":
         with STATE_LOCK:
             STATE["last_create_target_params"] = dict(p)
-        t = new_target(p.get("url", "about:blank"), "tab" if p.get("forTab") else "page")
+        ttype = "tab" if p.get("forTab") else "page"
+        raw_url = p.get("url", "about:blank")
+        # Mimic Chrome/Edge: tab targets report url "", and a raw query like
+        # "url=https%3A..." (legacy /json/new?url= form) is an invalid URL -> about:blank.
+        if ttype == "tab":
+            turl = ""
+        elif not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", raw_url):
+            turl = "about:blank"
+        else:
+            turl = raw_url
+        t = new_target(turl, ttype)
         return {"targetId": t["targetId"]}
     if m == "Target.createBrowserContext":
         delay_ms = p.get("delay_ms", 0)

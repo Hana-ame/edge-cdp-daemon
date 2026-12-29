@@ -224,17 +224,20 @@ def run(port):
     assert st == 200 and json.loads(b) == {"version": {"major": "1", "minor": "3"}}, (st, b)
 
     st, h, b = http_req(port, "/")
-    assert st == 200 and "html" in h.get("content-type", ""), (st, h, b)
-    assert b"Inspectable pages" in b, b
-    assert f"http://127.0.0.1:{port}/json/list".encode() in b, b
-    assert b"127.0.0.1:9987" not in b, b
-    if AUTH_TOKEN:
-        assert h.get("x-cdp-daemon-auth") == "on", h
-        assert b"Auth: ON" in b, b
+    assert st == 200 and "html" in h.get("content-type", "").lower(), (st, h, b)
+    if "x-cdp-daemon-auth" in h:
+        # Python/Node 参考实现仍注入鉴权 banner（C++ 已对齐浏览器空 body）
+        if AUTH_TOKEN:
+            assert h.get("x-cdp-daemon-auth") == "on", h
+            assert b"Auth: ON" in b, b
+        else:
+            assert h.get("x-cdp-daemon-auth") == "off", h
+            assert b"Auth: OFF" in b, b
+        assert b"--token" in b and b"CDP_DAEMON_TOKEN" in b and b"Authorization: Bearer" in b, b
     else:
-        assert h.get("x-cdp-daemon-auth") == "off", h
-        assert b"Auth: OFF" in b, b
-    assert b"--token" in b and b"CDP_DAEMON_TOKEN" in b and b"Authorization: Bearer" in b, b
+        # C++ 与 Chrome/Edge 一致：200 text/html; charset=UTF-8 空 body，无 daemon 自定义头
+        assert h.get("content-type") == "text/html; charset=UTF-8" and b == b"", (st, h, b)
+        assert b"127.0.0.1:9987" not in b, b
 
     st, _, b = http_req(port, "/json/new?url=https://new.example/", method="PUT")
     assert st == 200, (st, b)
@@ -255,8 +258,8 @@ def run(port):
               "/cookies", "/open?url=about:blank", "/quit"):
         st, _, b = http_req(port, p)
         assert st == 404, (p, st, b)
-    st, _, b = http_req(port, "/nope")
-    assert st == 404 and b == b"Unknown path: /nope", (st, b)
+    st, h, b = http_req(port, "/nope")
+    assert st == 404 and b == b"" and h.get("content-type") == "text/html", (st, h, b)
 
     # ---------- WS：browser 级端点 ----------
     c = WSClient("127.0.0.1", port, WS_PATH)

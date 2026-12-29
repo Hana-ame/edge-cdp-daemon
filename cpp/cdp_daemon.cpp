@@ -62,6 +62,7 @@ using sock_t = int;
 #include <vector>
 
 #include "protocol_json.h"
+#include "protocol_chrome_json.h"
 
 static const char* WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -2325,35 +2326,6 @@ private:
 // ---------------------------------------------------------------------------
 // HTTP proxy + WS endpoint handlers
 // ---------------------------------------------------------------------------
-static std::string inject_root_auth_banner(const std::string& body, const std::vector<Header>& resp_headers) {
-    bool auth_on = !AUTH_TOKEN.empty();
-    std::string plain = auth_on
-        ? "[edge-cdp-daemon] Auth: ON. Configured via --token <key> or env CDP_DAEMON_TOKEN; clients pass header: Authorization: Bearer <key>"
-        : "[edge-cdp-daemon] Auth: OFF (open mode). Enable via --token <key> or env CDP_DAEMON_TOKEN; clients pass header: Authorization: Bearer <key>";
-    std::string html_msg = auth_on
-        ? "[edge-cdp-daemon] Auth: ON. Configured via --token &lt;key&gt; or env CDP_DAEMON_TOKEN; clients pass header: Authorization: Bearer &lt;key&gt;"
-        : "[edge-cdp-daemon] Auth: OFF (open mode). Enable via --token &lt;key&gt; or env CDP_DAEMON_TOKEN; clients pass header: Authorization: Bearer &lt;key&gt;";
-    std::string ctype = to_lower(get_header(resp_headers, "content-type"));
-    std::string low = to_lower(body);
-    if (ctype.find("html") != std::string::npos ||
-        low.find("<html") != std::string::npos ||
-        low.find("<body") != std::string::npos) {
-        std::string div =
-            "<div id=\"cdp-daemon-auth\" style=\"padding:8px 12px;margin:0 0 12px 0;"
-            "background:#f4f4f5;border:1px solid #d4d4d8;font-family:monospace;font-size:13px;\">" +
-            html_msg + "</div>";
-        size_t idx = low.find("<body");
-        if (idx != std::string::npos) {
-            size_t gt = body.find('>', idx);
-            if (gt != std::string::npos) {
-                return body.substr(0, gt + 1) + div + body.substr(gt + 1);
-            }
-        }
-        return div + body;
-    }
-    return plain + "\n" + body;
-}
-
 static std::string query_param(const std::string& target, const std::string& key) {
     size_t q = target.find('?');
     if (q == std::string::npos) return "";
@@ -2405,25 +2377,16 @@ static bool query_has_for_tab(const std::string& target) {
     return false;
 }
 
-// /json/new query parsing, accepting both Chromium's raw-URL form
-// (/json/new?https://example.com) and the legacy url=... form
-// (/json/new?url=https%3A%2F%2Fexample.com), with an optional for_tab flag.
+// /json/new query parsing: Chromium treats the raw query component (minus a
+// standalone for_tab flag) as the target URL, without percent-decoding or
+// url= legacy translation. Both Chrome 159 and Edge 159 open about:blank for
+// /json/new?url=https%3A%2F%2F... because the browser rejects that raw URL.
 static void parse_json_new_query(const std::string& target, std::string& out_url, bool& out_for_tab) {
     out_url.clear();
     out_for_tab = false;
     for (const auto& c : query_components(target)) {
         if (c == "for_tab") { out_for_tab = true; continue; }
-        if (out_url.empty()) {
-            if (c.rfind("url=", 0) == 0) {
-                std::string v = c.substr(4);
-                for (char& ch : v) if (ch == '+') ch = ' ';
-                out_url = url_decode(v);
-            } else {
-                // Chromium passes the raw query component through as the URL without
-                // percent-decoding it (Edge 159 keeps %20 in the opened target URL).
-                out_url = c;
-            }
-        }
+        if (out_url.empty()) out_url = c;
     }
     if (out_url.empty()) out_url = "about:blank";
 }
@@ -2440,9 +2403,10 @@ static FrontendTemplate fetch_frontend_template(Upstream* upstream) {
         Json r = upstream->invoke("Browser.getVersion", Json::obj(), 5000);
         const Json* prod = r.get("product");
         const Json* rev = r.get("revision");
-        if (prod && prod->type == Json::STR && prod->s.rfind("Edg/", 0) == 0 &&
-            rev && rev->type == Json::STR && !rev->s.empty()) {
-            ft.edge = true;
+        if (prod && prod->type == Json::STR) {
+            ft.edge = (prod->s.rfind("Edg/", 0) == 0);
+        }
+        if (rev && rev->type == Json::STR && !rev->s.empty()) {
             ft.revision = rev->s;
         }
     } catch (...) {}
@@ -2456,9 +2420,13 @@ static std::string target_frontend_url(const Json& ti, const std::string& id, co
     if (tp && tp->type == Json::STR && (tp->s == "service_worker" || tp->s == "shared_worker")) {
         page = "worker_app.html";
     }
-    if (ft.edge && !ft.revision.empty()) {
-        return "https://aka.ms/docs-landing-page/serve_rev/" + ft.revision + "/" + page +
-               "?ws=" + req_host + "/devtools/page/" + id;
+    if (!ft.revision.empty()) {
+        // Chromium's kRemoteUrlPattern uses the Chrome DevTools frontend host;
+        // Edge's embedder replaces it with aka.ms/docs-landing-page.
+        const std::string host = ft.edge
+            ? "https://aka.ms/docs-landing-page/serve_rev/"
+            : "https://chrome-devtools-frontend.appspot.com/serve_rev/";
+        return host + ft.revision + "/" + page + "?ws=" + req_host + "/devtools/page/" + id;
     }
     return "devtools://devtools/bundled/" + page + "?ws=" + req_host + "/devtools/page/" + id;
 }
@@ -2551,18 +2519,23 @@ static Json synth_json_list(const std::string& req_host, Upstream* upstream, boo
     return arr;
 }
 
-static const std::string& embedded_protocol_json() {
-    static const std::string cached = []() {
+static const std::string& embedded_protocol_json(bool edge) {
+    static const std::string edge_cached = []() {
         std::string s;
         for (const char* part : kProtocolJsonParts) s += part;
         return s;
     }();
-    return cached;
+    static const std::string chrome_cached = []() {
+        std::string s;
+        for (const char* part : kProtocolJsonChromeParts) s += part;
+        return s;
+    }();
+    return edge ? edge_cached : chrome_cached;
 }
 
 static std::string synth_json_protocol(Upstream* upstream) {
-    (void)upstream;
-    return embedded_protocol_json();
+    FrontendTemplate ft = fetch_frontend_template(upstream);
+    return embedded_protocol_json(ft.edge);
 }
 
 static bool synth_json_new(const std::string& req_host, const std::string& url, bool for_tab,
@@ -2626,14 +2599,6 @@ static bool synth_json_close(const std::string& id, Upstream* upstream) {
     } catch (...) {
         return false;
     }
-}
-
-static std::string synth_root_html(const std::string& req_host) {
-    return "<!doctype html><html><head><meta charset=\"utf-8\"><title>Inspectable pages</title></head>"
-           "<body><h1>Inspectable pages</h1>"
-           "<p><a href=\"http://" + req_host + "/json/version\">/json/version</a></p>"
-           "<p><a href=\"http://" + req_host + "/json/list\">/json/list</a></p>"
-           "</body></html>";
 }
 
 static bool proxy_http(sock_t client, const HttpRequest& req, const std::string& remote, Upstream* upstream) {
@@ -2784,9 +2749,14 @@ static bool proxy_http(sock_t client, const HttpRequest& req, const std::string&
                 handled = true;
             }
         } else if (m_get_head && req_path == "/") {
-            std::vector<Header> no_hdrs;
-            sbody = inject_root_auth_banner(synth_root_html(req_host), no_hdrs);
+            // Both Chrome and Edge return 200 text/html; charset=UTF-8 with an empty body.
             syn_ctype = "text/html; charset=UTF-8";
+            handled = true;
+        } else {
+            // Both Chrome and Edge return 404 text/html with an empty body for unknown paths.
+            syn_status = 404;
+            syn_reason = "Not Found";
+            syn_ctype = "text/html";
             handled = true;
         }
         if (handled) {
@@ -2800,9 +2770,6 @@ static bool proxy_http(sock_t client, const HttpRequest& req, const std::string&
             out += "X-Frame-Options: DENY\r\n";
             out += "Content-Security-Policy: frame-ancestors 'none'\r\n";
             if (!syn_location.empty()) out += "Location: " + syn_location + "\r\n";
-            if (req_path == "/") {
-                out += std::string("X-CDP-Daemon-Auth: ") + (AUTH_TOKEN.empty() ? "off" : "on") + "\r\n";
-            }
             out += "Content-Length: " + std::to_string(sbody.size()) + "\r\n";
             out += ka ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
             if (req.method != "HEAD") out += sbody;
@@ -2817,10 +2784,6 @@ static bool proxy_http(sock_t client, const HttpRequest& req, const std::string&
     replace_all(body, "127.0.0.1:" + bp, req_host);
     replace_all(body, "localhost:" + bp, req_host);
     replace_all(body, "[::1]:" + bp, req_host);
-
-    if (req.method == "GET" && req_path == "/") {
-        body = inject_root_auth_banner(body, resp.headers);
-    }
     std::string out = "HTTP/1.1 " + std::to_string(resp.status) + " " +
                       (resp.reason.empty() ? reason_for(resp.status) : resp.reason) + "\r\n";
     for (const auto& h : resp.headers) {
@@ -2830,9 +2793,6 @@ static bool proxy_http(sock_t client, const HttpRequest& req, const std::string&
             continue;
         }
         out += h.name + ": " + h.value + "\r\n";
-    }
-    if (req_path == "/") {
-        out += std::string("X-CDP-Daemon-Auth: ") + (AUTH_TOKEN.empty() ? "off" : "on") + "\r\n";
     }
     bool keep_alive = client_wants_keepalive(req);
     out += "Content-Length: " + std::to_string(body.size()) + "\r\n";
