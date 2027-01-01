@@ -599,7 +599,8 @@ def run_suite_for(name, base_cmd, tmpdir):
         # 3. --no-focus + --log 审计 + 并发压测（显式开启 token）
         test_no_focus_and_audit_and_stress(name, base_cmd, port_file, tmpdir)
 
-        # 3. 完整 ws_smoke（含安全门禁、chunked/413/400、Browser.close、深层 JSON、竞态清理、autoAttach、1002/1009、上游断开退出）
+        # 3. 完整 ws_smoke（含安全门禁、chunked/413/400、Browser.close、深层 JSON、竞态清理、autoAttach、1002/1009、上游断开）
+        #    cpp 实现在上游断开后自动重连（reconnect=True），python/node 参考实现仍退出
         listen_port = free_port()
         env = dict(os.environ)
         env["CDP_DEVTOOLS_PORT_FILE"] = str(port_file)
@@ -614,10 +615,17 @@ def run_suite_for(name, base_cmd, tmpdir):
         try:
             wait_http_ready(listen_port, token=TOKEN, timeout=15.0)
             ws_smoke.AUTH_TOKEN = TOKEN
-            ws_smoke.run(listen_port)
-            # ws_smoke 末尾会触发 Mock.closeUpstream，确认 daemon 确实以非 0 退出
-            rc = daemon_proc.wait(timeout=8)
-            assert rc != 0, f"[{name}] expected non-zero exit after upstream close, got {rc}"
+            reconnect = (name == "cpp")
+            ws_smoke.run(listen_port, reconnect=reconnect)
+            if reconnect:
+                # ws_smoke 末尾触发 Mock.closeUpstream：cpp daemon 必须自动重连、进程仍存活
+                time.sleep(0.5)
+                assert daemon_proc.poll() is None, \
+                    f"[{name}] daemon exited after upstream close (rc={daemon_proc.poll()})"
+            else:
+                # ws_smoke 末尾会触发 Mock.closeUpstream，确认 daemon 确实以非 0 退出
+                rc = daemon_proc.wait(timeout=8)
+                assert rc != 0, f"[{name}] expected non-zero exit after upstream close, got {rc}"
         finally:
             if daemon_proc.poll() is None:
                 terminate_proc(daemon_proc)

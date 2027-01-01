@@ -1,8 +1,9 @@
 // edge-cdp-daemon (C++17, zero external dependencies, single file)
 //
 // Transparent CDP proxy: exposes exactly the browser debugging HTTP + WS
-// interface, loopback-only with Bearer token auth, and connects to the browser
-// WS exactly once (never reconnects; exits when upstream closes).
+// interface, loopback-only with Bearer token auth, and keeps one upstream WS
+// to the browser. If that upstream WS drops it tears down downstream clients
+// (close 1011), re-reads DevToolsActivePort and reconnects with backoff.
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1370,6 +1371,48 @@ static std::string BROWSER_WS_PATH;
 static long long CONNECT_TIMEOUT_MS = -1;  // -1 = infinite
 static const char* DEFAULT_CPP_PORT = "9413";
 
+// The browser endpoint is re-read from DevToolsActivePort on every reconnect,
+// so HTTP handler threads and the reconnect thread share it under a mutex.
+static std::mutex g_endpoint_mu;
+static int endpoint_port() {
+    std::lock_guard<std::mutex> lk(g_endpoint_mu);
+    return BROWSER_PORT;
+}
+static std::string endpoint_path() {
+    std::lock_guard<std::mutex> lk(g_endpoint_mu);
+    return BROWSER_WS_PATH;
+}
+static void set_browser_endpoint(int port, const std::string& ws_path) {
+    std::lock_guard<std::mutex> lk(g_endpoint_mu);
+    BROWSER_PORT = port;
+    BROWSER_WS_PATH = ws_path;
+}
+
+// DevToolsActivePort: line 1 = debugging port, line 2 = browser ws path.
+static bool read_devtools_active_port(const std::string& file, int& port,
+                                      std::string& ws_path, std::string& err) {
+    try {
+        std::ifstream f(file);
+        if (!f) throw std::runtime_error("cannot open file");
+        std::vector<std::string> lines;
+        std::string line;
+        while (std::getline(f, line)) {
+            std::string t = trim(line);
+            if (!t.empty()) lines.push_back(t);
+        }
+        if (lines.size() < 2) throw std::runtime_error("missing lines");
+        int p = std::stoi(lines[0]);
+        if (p < 1 || p > 65535) throw std::runtime_error("invalid port");
+        if (lines[1].empty() || lines[1][0] != '/') throw std::runtime_error("invalid websocket path");
+        port = p;
+        ws_path = lines[1];
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // downstream WS connection + Client
 // ---------------------------------------------------------------------------
@@ -1604,17 +1647,32 @@ struct PtrLess {
 // ---------------------------------------------------------------------------
 class WsUpstream {
 public:
+    WsUpstream() = default;
     WsUpstream(int port, const std::string& path, long long timeout_ms) {
+        connect_to(port, path, timeout_ms);
+    }
+    ~WsUpstream() { close(); }
+
+    // (Re)connect to ws://127.0.0.1:port/path. Any previous socket is closed
+    // first. Throws on failure (socket left closed; call again to retry).
+    void connect_to(int port, const std::string& path, long long timeout_ms) {
+        std::lock_guard<std::mutex> lk(wmu_);
+        if (s_ != INVALID_SOCK) {
+            SOCK_CLOSE(s_);
+            s_ = INVALID_SOCK;
+        }
+        buf_.clear();
+        closed_.store(false);
         s_ = connect_tcp("127.0.0.1", port, timeout_ms);
         try {
             handshake(port, path, timeout_ms);
         } catch (...) {
             SOCK_CLOSE(s_);
             s_ = INVALID_SOCK;
+            closed_.store(true);
             throw;
         }
     }
-    ~WsUpstream() { close(); }
 
     void send_text(const std::string& text) { send_frame(0x1, text); }
 
@@ -1652,7 +1710,15 @@ public:
     }
 
     void close() {
+        std::lock_guard<std::mutex> lk(wmu_);
+        closed_.store(true);
         if (s_ != INVALID_SOCK) {
+            // shutdown() first so a reader thread blocked in recv() wakes up.
+#ifdef _WIN32
+            ::shutdown(s_, SD_BOTH);
+#else
+            ::shutdown(s_, SHUT_RDWR);
+#endif
             SOCK_CLOSE(s_);
             s_ = INVALID_SOCK;
         }
@@ -2012,32 +2078,101 @@ public:
         audit_event("ws_close", f);
     }
 
-    [[noreturn]] void dead(const std::string& why) {
-        if (!closed_.exchange(true)) {
-            log_line("[daemon] upstream closed: %s; exiting (never reconnect)", why.c_str());
-            std::vector<std::shared_ptr<Client>> clients;
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                for (auto& c : clients_) clients.push_back(c);
-                clients_.clear();
-                browser_clients_.clear();
-                auto_attach_clients_.clear();
-                pending_.clear();
-                session_owners_.clear();
-                pending_attach_events_.clear();
-                upstream_auto_attach_ = false;
+    bool is_closed() const { return closed_.load(); }
+
+    // Upstream WS dropped: close every downstream client (1011), wake pending
+    // callers, then reconnect (re-reading DevToolsActivePort). Only the first
+    // caller wins; concurrent callers just return.
+    void dead(const std::string& why) {
+        if (closed_.exchange(true)) return;
+        log_line("[daemon] upstream closed: %s; reconnecting", why.c_str());
+        std::vector<std::shared_ptr<Client>> clients;
+        std::vector<std::shared_ptr<Pending>> waiters;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& c : clients_) clients.push_back(c);
+            for (auto& kv : pending_) {
+                if (kv.second && kv.second->kind == Pending::INVOKE) waiters.push_back(kv.second);
             }
-            for (auto& c : clients) {
-                try { c->wsconn.send_close(1011, "upstream closed"); } catch (...) {}
-            }
-            for (auto& c : clients) {
-                try { c->wsconn.drain(300); } catch (...) {}
-            }
-            try { ws_.close(); } catch (...) {}
+            clients_.clear();
+            browser_clients_.clear();
+            auto_attach_clients_.clear();
+            pending_.clear();
+            session_owners_.clear();
+            pending_attach_events_.clear();
+            upstream_auto_attach_ = false;
         }
-        std::fflush(stdout);
-        std::fflush(stderr);
-        std::_Exit(1);
+        for (auto& p : waiters) {
+            {
+                std::lock_guard<std::mutex> lk(p->mu);
+                if (p->done) continue;
+                p->has_error = true;
+                p->error = Json::obj();
+                p->error.set("code", Json::num(-32000));
+                p->error.set("message", Json::str("upstream closed"));
+                p->done = true;
+            }
+            p->cv.notify_all();
+        }
+        for (auto& c : clients) c->closed.store(true);
+        for (auto& c : clients) {
+            try { c->wsconn.send_close(1011, "upstream closed"); } catch (...) {}
+        }
+        for (auto& c : clients) {
+            try { c->wsconn.drain(300); } catch (...) {}
+            Json f = Json::obj();
+            f.set("remote", Json::str(c->remote));
+            f.set("kind", Json::str(c->kind));
+            f.set("sessions_detached", Json::num(0));
+            f.set("contexts_disposed", Json::num(0));
+            f.set("reason", Json::str("upstream_closed"));
+            audit_event("ws_close", f);
+        }
+        try { ws_.close(); } catch (...) {}
+
+        // Make sure the old reader thread is gone before the socket is reused.
+        if (reader_.joinable()) {
+            if (reader_.get_id() == std::this_thread::get_id()) {
+                reader_.detach();
+            } else {
+                reader_.join();
+            }
+        }
+        reconnect_loop();
+    }
+
+    // Reconnect with exponential backoff (200ms -> 5s). Each attempt re-reads
+    // DevToolsActivePort so a restarted browser (new port / new ws path) is
+    // picked up; if the file is unreadable the last known endpoint is retried.
+    void reconnect_loop() {
+        long long delay_ms = 200;
+        for (;;) {
+            int port = 0;
+            std::string path;
+            std::string ferr;
+            if (!read_devtools_active_port(PORT_FILE, port, path, ferr)) {
+                port = endpoint_port();
+                path = endpoint_path();
+                log_line("[daemon] reconnect: cannot read DevToolsActivePort (%s); retry ws://127.0.0.1:%d%s",
+                         ferr.c_str(), port, path.c_str());
+            }
+            try {
+                ws_.connect_to(port, path, CONNECT_TIMEOUT_MS);
+                set_browser_endpoint(port, path);
+                log_line("[daemon] reconnected ws://127.0.0.1:%d%s", port, path.c_str());
+                Json rf = Json::obj();
+                rf.set("port", Json::num(port));
+                rf.set("path", Json::str(path));
+                audit_event("reconnect", rf);
+                reader_ = std::thread([this] { reader_loop(); });
+                closed_.store(false);
+                return;
+            } catch (const std::exception& e) {
+                log_line("[daemon] reconnect failed: %s; retry in %lld ms", e.what(), delay_ms);
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+                delay_ms = std::min<long long>(delay_ms * 2, 5000);
+            }
+        }
     }
 
 private:
@@ -2463,7 +2598,7 @@ static Json synth_target_entry(const Json& ti, const std::string& req_host, cons
 
 static std::string synth_json_version(const std::string& req_host, Upstream* upstream) {
     Json v = Json::obj();
-    v.set("webSocketDebuggerUrl", Json::str("ws://" + req_host + BROWSER_WS_PATH));
+    v.set("webSocketDebuggerUrl", Json::str("ws://" + req_host + endpoint_path()));
     if (upstream) {
         try {
             Json r = upstream->invoke("Browser.getVersion", Json::obj(), 5000);
@@ -2602,6 +2737,7 @@ static bool synth_json_close(const std::string& id, Upstream* upstream) {
 }
 
 static bool proxy_http(sock_t client, const HttpRequest& req, const std::string& remote, Upstream* upstream) {
+    const int bport = endpoint_port();
     std::string req_path = strip_query(req.target);
     if (NO_FOCUS && req_path.rfind("/json/activate/", 0) == 0) {
         Json bf = Json::obj();
@@ -2627,7 +2763,7 @@ static bool proxy_http(sock_t client, const HttpRequest& req, const std::string&
         if (kl == "content-length") has_cl = true;
         head += h.name + ": " + h.value + "\r\n";
     }
-    head += "Host: 127.0.0.1:" + std::to_string(BROWSER_PORT) + "\r\n";
+    head += "Host: 127.0.0.1:" + std::to_string(bport) + "\r\n";
     if (!req.body.empty() && !has_cl) {
         head += "Content-Length: " + std::to_string(req.body.size()) + "\r\n";
     }
@@ -2639,7 +2775,7 @@ static bool proxy_http(sock_t client, const HttpRequest& req, const std::string&
     bool ok = false;
     std::string err;
     try {
-        up = connect_tcp("127.0.0.1", BROWSER_PORT, 60000);
+        up = connect_tcp("127.0.0.1", bport, 60000);
         if (!socket_write_all(up, head)) throw std::runtime_error("write request failed");
         std::string buf;
         ok = read_http_response(up, buf, req.method == "HEAD", resp);
@@ -2780,7 +2916,7 @@ static bool proxy_http(sock_t client, const HttpRequest& req, const std::string&
     }
 
     std::string body = resp.body;
-    std::string bp = std::to_string(BROWSER_PORT);
+    std::string bp = std::to_string(bport);
     replace_all(body, "127.0.0.1:" + bp, req_host);
     replace_all(body, "localhost:" + bp, req_host);
     replace_all(body, "[::1]:" + bp, req_host);
@@ -2814,10 +2950,15 @@ static void handle_ws(sock_t& client, const HttpRequest& req, std::string& lefto
     std::string target = req.target;
     size_t q = target.find_first_of("?#");
     if (q != std::string::npos) target.resize(q);
+    if (upstream->is_closed()) {
+        audit_http_req(remote, req.method, req.target, 503, "upstream_reconnecting");
+        send_plain(client, 503, "Service Unavailable", "upstream reconnecting");
+        return;
+    }
 
     std::string kind;
     std::string main_session;
-    if (target == BROWSER_WS_PATH) {
+    if (target == endpoint_path()) {
         kind = "browser";
     } else if (target.rfind("/devtools/page/", 0) == 0 && target.size() > std::strlen("/devtools/page/")) {
         std::string target_id = url_decode(target.substr(std::strlen("/devtools/page/")));
@@ -3106,25 +3247,12 @@ int main(int argc, char** argv) {
     PORT_FILE = (pf && *pf) ? std::string(pf) : default_port_file();
     CONNECT_TIMEOUT_MS = parse_connect_timeout_env(std::getenv("CDP_CONNECT_TIMEOUT"));
 
-    try {
-        std::ifstream f(PORT_FILE);
-        if (!f) throw std::runtime_error("cannot open file");
-        std::vector<std::string> lines;
-        std::string line;
-        while (std::getline(f, line)) {
-            std::string t = trim(line);
-            if (!t.empty()) lines.push_back(t);
+    {
+        std::string ferr;
+        if (!read_devtools_active_port(PORT_FILE, BROWSER_PORT, BROWSER_WS_PATH, ferr)) {
+            log_err_line("[daemon] cannot read DevToolsActivePort %s: %s", PORT_FILE.c_str(), ferr.c_str());
+            return 1;
         }
-        if (lines.size() < 2) throw std::runtime_error("missing lines");
-        BROWSER_PORT = std::stoi(lines[0]);
-        if (BROWSER_PORT < 1 || BROWSER_PORT > 65535) throw std::runtime_error("invalid port");
-        BROWSER_WS_PATH = lines[1];
-        if (BROWSER_WS_PATH.empty() || BROWSER_WS_PATH[0] != '/') {
-            throw std::runtime_error("invalid websocket path");
-        }
-    } catch (const std::exception& e) {
-        log_err_line("[daemon] cannot read DevToolsActivePort %s: %s", PORT_FILE.c_str(), e.what());
-        return 1;
     }
 
     sock_t server = INVALID_SOCK;
@@ -3155,7 +3283,7 @@ int main(int argc, char** argv) {
         sf.set("no_focus", Json::boolean(NO_FOCUS));
         audit_event("startup", sf);
     }
-    log_line("[daemon] connected (never reconnects); listening http://%s:%d (%s)",
+    log_line("[daemon] connected (auto-reconnect on upstream close); listening http://%s:%d (%s)",
              LISTEN_HOST.c_str(), LISTEN_PORT,
              AUTH_TOKEN.empty() ? "auth OFF" : "Bearer auth ON");
 

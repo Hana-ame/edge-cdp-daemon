@@ -347,7 +347,7 @@ def serve_ws(sock, headers, leftover=b""):
                 continue
             m = msg.get("method")
             if m == "Mock.closeUpstream":
-                # 测试用：直接关闭这条上游 WS，验证 daemon 退出而不是重连
+                # 测试用：直接关闭这条上游 WS（python/node daemon 应退出；cpp daemon 应自动重连）
                 try:
                     send_frame(sock, 0x8, struct.pack(">H", 1000))
                 except OSError:

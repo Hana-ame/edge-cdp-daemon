@@ -11,7 +11,7 @@ C++ 是生产实现；Python、Node 为不依赖第三方库的单文件参考�
 - **防打扰**：`--no-focus` 给 `Target.createTarget` 注入 `background:true`，并本地屏蔽 WS 上的 `Target.activateTarget` / `Page.bringToFront`（含无 `id` 消息）以及 HTTP `GET /json/activate/<id>`。
 - **审计日志**：`--log <path>` 输出仅含元数据的毫秒级 UTC JSONL（不含 token、请求/响应体或 CDP params）。
 - **大载荷与协议保护**：WebSocket 单帧/单消息上限 **128 MB**（超限返回 `1009`，未知 opcode 返回 `1002`）；HTTP 请求/响应体上限 **64 MB**（超限返回 `413`），支持 `Transfer-Encoding: chunked` 请求体。
-- **从不重连**：与浏览器的 WebSocket 只在启动时连接一次；上游断开时守护进程直接退出，不会重建连接（重建会再次触发 Edge 人工确认）。
+- **断线自动重连（C++）**：上游 WebSocket 断开时，所有下游客户端收到 close `1011`，守护进程重读 `DevToolsActivePort` 后按 200ms→5s 退避重连（浏览器重启换了端口或 uuid 会自动跟随），重连成功继续服务、进程不退出；重连期间新的 WS 连接返回 `503`。Python / Node 参考实现仍是上游断开即退出。
 
 ## 为什么需要它
 
@@ -21,7 +21,7 @@ C++ 是生产实现；Python、Node 为不依赖第三方库的单文件参考�
 2. 把默认 profile 复制到别的目录再开端口也不行：v20 Cookie 用 App-Bound Encryption 加密，密钥绑定原 profile。
 3. 唯一能带真实登录态的通道是 `edge://inspect` → **Remote debugging** → 勾选 *Allow remote debugging for this browser instance*。但这条通道**每建立一条新的 WebSocket 连接，浏览器都要人工点一次确认**。
 
-这个守护进程就是解法：**连接只建一次，之后所有客户端复用同一条 socket**。
+这个守护进程就是解法：**连接只建一次，之后所有客户端复用同一条 socket**（C++ 版在上游断开后会自动重读 `DevToolsActivePort` 再连一次，见下文行为约定）。
 
 ## 前置：开启调试通道
 
@@ -58,7 +58,7 @@ g++ -std=c++17 -O2 -pthread -o edge-cdp-daemon-cpp.exe cpp/cdp_daemon.cpp -lws2_
 ./edge-cdp-daemon-cpp
 ```
 
-首次启动会建立 WebSocket，**此时浏览器弹一次确认，点允许**。确认之后守护进程才开始监听端口；之后进程活着就一直用这条连接。等确认默认**无限等待**（`CDP_CONNECT_TIMEOUT` 默认 `0`），放多久点都行。
+首次启动会建立 WebSocket，**此时浏览器弹一次确认，点允许**。确认之后守护进程才开始监听端口；之后进程活着就一直用这条连接（C++ 版上游断开后会自动重读 `DevToolsActivePort` 重新连接，若浏览器再次要求确认仍会弹窗）。等确认默认**无限等待**（`CDP_CONNECT_TIMEOUT` 默认 `0`），放多久点都行。
 
 ### 默认开放模式直接调用
 
@@ -140,7 +140,7 @@ ws://<host>:<port>/devtools/page/<targetId>     # 与浏览器 /json/list 返回
 
 ### 行为约定
 
-- **上游断开即退出**：浏览器关闭或上游 WS 出错后，所有下游客户端收到 close `1011`，守护进程退出（不重连、不新建第二条 WebSocket）。
+- **上游断开自动重连（C++）**：浏览器关闭或上游 WS 出错后，所有下游客户端收到 close `1011`（在途请求以 `upstream closed` 失败），守护进程重读 `DevToolsActivePort`（端口 / uuid 变了自动跟随，文件读不到则沿用上一次的值）并按 200ms→5s 指数退避重试连接（每次握手仍受 `CDP_CONNECT_TIMEOUT` 约束），重连成功后继续服务；重连期间新的 WS 握手返回 `503`。审计日志记一条 `reconnect` 事件。Python / Node 参考实现仍是上游断开即退出。
 - **监听与 Host 校验**：默认绑定 `0.0.0.0` 并允许任意合法 `Host`（便于局域网访问）；当 `--host` / `CDP_DAEMON_HOST` 设为 `127.0.0.1` / `localhost` / `::1` 时，非回环 `Host` 返回 `421 Misdirected Request`。重复 `Host` 或非法端口一律返回 `421`。
 - **Origin 校验**：任何带 `Origin` 头的 HTTP 或 WS 请求无条件返回 `403 Forbidden`。
 - **Bearer 鉴权（默认关闭）**：默认不开启鉴权；仅当显式设置 `--token` 或 `CDP_DAEMON_TOKEN` 时开启。开启后所有 HTTP 与 WS 请求必须带唯一的 `Authorization: Bearer <token>` 头，否则返回 `401 Unauthorized`（含 `WWW-Authenticate: Bearer` 与 `X-CDP-Daemon-Auth: on`）。
@@ -180,7 +180,7 @@ Windows 监听 socket 使用 `SO_EXCLUSIVEADDRUSE`，避免同端口被其他进
 
 仓库提供三份测试脚本：
 - `tests/mock_cdp.py`：同端口模拟浏览器调试 HTTP 接口与浏览器级 WebSocket。
-- `tests/ws_smoke.py`：覆盖 HTTP 透传与 URL 改写、`GET /` 与浏览器一致的响应（参考实现仍注入 banner 时兼容断言）、安全门禁（`401` / `403` / `421` / 重复头）、`chunked` / `413` / `400`、`Browser.close` 本地拦截（含无 `id`）、260 层深层 JSON、在途 `createBrowserContext` / `attachToTarget` 断开清理、多客户端 `setAutoAttach` 隔离、`1002` / `1009` 错误关闭与上游断开退出。
+- `tests/ws_smoke.py`：覆盖 HTTP 透传与 URL 改写、`GET /` 与浏览器一致的响应（参考实现仍注入 banner 时兼容断言）、安全门禁（`401` / `403` / `421` / 重复头）、`chunked` / `413` / `400`、`Browser.close` 本地拦截（含无 `id`）、260 层深层 JSON、在途 `createBrowserContext` / `attachToTarget` 断开清理、多客户端 `setAutoAttach` 隔离、`1002` / `1009` 错误关闭与上游断开行为（C++ 重连并继续服务、参考实现退出）。
 - `tests/regression_test.py`：一键对 Python / Node / C++ 三端执行全量回归，额外验证缺失/大小写错误的 `Sec-WebSocket-Accept` 拒绝、默认 `0.0.0.0` + 无鉴权模式、`--host 127.0.0.1` 回环限制、`--no-focus`（WS + HTTP）、`--log` 审计脱敏与毫秒时间戳、以及并发快连快断压测。
 
 ```bash
@@ -202,7 +202,7 @@ python tests/regression_test.py --only cpp --cpp-bin /path/to/edge-cdp-daemon-cp
 
 - 不要直接把无鉴权端口暴露到公网。
 - 如需审计访问，使用 `--log <path>`（仅记录元数据，不记录 token 与 CDP params）。
-- 浏览器关掉或上游 WS 断开后守护进程会直接退出，需要重新启动并再次在 Edge 里点确认。
+- C++ 版上游 WS 断开后会自动重读 `DevToolsActivePort` 重连（若浏览器再次要求确认会再弹一次窗）；Python / Node 版仍会直接退出，需要重新启动。
 
 ## License
 

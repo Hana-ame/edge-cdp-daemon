@@ -79,7 +79,7 @@ jobs:
             exit 1
           fi
           set +e
-          python tests/ws_smoke.py 9485
+          python tests/ws_smoke.py 9485 --reconnect
           rc=$?
           set -e
           if [ "$rc" -ne 0 ]; then

@@ -7,7 +7,9 @@
     旧的自定义接口（/status、/js、/targets 等）不存在（404）。
   - WS /devtools/browser/mock-uuid 与 /devtools/page/<targetId>：标准 CDP 消息收发、
     事件、大帧、ping/pong、多客户端并发、各自断开互不影响。
-  - 上游 WS 连接数始终为 1（Mock.getConnCount），上游断开后 daemon 退出而不是重连。
+  - 上游 WS 连接数始终为 1（Mock.getConnCount）；上游断开后：
+    Python/Node 参考实现直接退出（默认，reconnect=False）；
+    C++ 实现自动重连并继续服务（reconnect=True：下游收到 1011，重连后 upstream 连接数 +1）。
 
 用法（设置 CDP_DAEMON_TOKEN 时请求会自动带上 Authorization: Bearer）：
   mkdir -p tests/tmp
@@ -196,7 +198,7 @@ def recv_until_id(c, wanted):
             events.append(m)
 
 
-def run(port):
+def run(port, reconnect=False):
     # ---------- HTTP：与浏览器调试端口一致 ----------
     st, _, b = http_req(port, "/json/version")
     assert st == 200, (st, b)
@@ -555,23 +557,70 @@ def run(port):
     assert op == 0x8 and len(payload) >= 2 and struct.unpack(">H", payload[:2])[0] == 1009, (op, payload)
     c_big_hdr.close()
 
-    # 上游断开 → daemon 退出，永不重连
-    c.send_text({"id": 99, "method": "Mock.closeUpstream"})
-    deadline = time.time() + 8
-    dead = False
-    while time.time() < deadline:
+    if reconnect:
+        # 上游断开 → cpp daemon 用 1011 关掉下游客户端，然后自动重连（进程不退出，upstream 连接数 +1）
+        c.send_text({"id": 99, "method": "Mock.closeUpstream"})
+        got_close = False
         try:
-            http_req(port, "/json/version", timeout=1)
-            time.sleep(0.15)
+            for _ in range(10):
+                op, payload = c.recv()
+                if op == 0x8:
+                    got_close = len(payload) >= 2 and struct.unpack(">H", payload[:2])[0] == 1011
+                    break
         except Exception:  # noqa: BLE001
-            dead = True
-            break
-    c.close()
-    assert dead, "daemon should exit (never reconnect) after upstream ws closes"
+            pass
+        c.close()
+        assert got_close, "downstream client should be closed with 1011 when upstream drops"
+
+        deadline = time.time() + 10
+        conns_after = None
+        while time.time() < deadline:
+            try:
+                nc = WSClient("127.0.0.1", port, WS_PATH)
+            except Exception:  # noqa: BLE001
+                time.sleep(0.2)
+                continue
+            try:
+                nc.send_text({"id": 1, "method": "Mock.getConnCount"})
+                r, _ = recv_until_id(nc, 1)
+                conns_after = r["result"]["count"]
+            except Exception:  # noqa: BLE001
+                conns_after = None
+            finally:
+                nc.close()
+            if conns_after and conns_after > base_conns:
+                break
+            time.sleep(0.2)
+        assert conns_after == base_conns + 1, (conns_after, base_conns)
+
+        # 重连后服务正常：新客户端走一次标准 WS 往返
+        nc = WSClient("127.0.0.1", port, WS_PATH)
+        try:
+            nc.send_text({"id": 2, "method": "Browser.getVersion"})
+            r2, _ = recv_until_id(nc, 2)
+            assert r2["result"]["product"] == "MockEdge/1.0", r2
+        finally:
+            nc.close()
+        st, _, b = http_req(port, "/json/version")
+        assert st == 200 and json.loads(b)["Browser"] == "MockEdge/1.0", (st, b)
+    else:
+        # 上游断开 → daemon 退出，永不重连
+        c.send_text({"id": 99, "method": "Mock.closeUpstream"})
+        deadline = time.time() + 8
+        dead = False
+        while time.time() < deadline:
+            try:
+                http_req(port, "/json/version", timeout=1)
+                time.sleep(0.15)
+            except Exception:  # noqa: BLE001
+                dead = True
+                break
+        c.close()
+        assert dead, "daemon should exit (never reconnect) after upstream ws closes"
     print(f"[ws_smoke] port {port}: OK")
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        raise SystemExit("usage: python tests/ws_smoke.py <port>")
-    run(int(sys.argv[1]))
+        raise SystemExit("usage: python tests/ws_smoke.py <port> [--reconnect]")
+    run(int(sys.argv[1]), reconnect="--reconnect" in sys.argv[2:])
